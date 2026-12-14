@@ -11,7 +11,7 @@ use crate::clipboard::{self, Clip, ClipHandle};
 use crate::config::Config;
 use crate::net;
 use crate::platform;
-use crate::protocol::{Msg, VERSION};
+use crate::protocol::{Msg, LEGACY_VERSION, VERSION};
 use engine::{ClientLink, Engine, Settings};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -60,6 +60,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let secret = Arc::new(cfg.secret.clone().into_bytes());
     let name = Arc::new(cfg.display_name());
     let side = cfg.server.client_side;
+    let retention_minutes = cfg.files.retention_minutes;
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
@@ -77,7 +78,15 @@ pub fn run(cfg: Config) -> Result<()> {
                     .peer_addr()
                     .map(|a| a.to_string())
                     .unwrap_or_default();
-                if let Err(e) = handle_conn(stream, &engine, clip.as_ref(), &secret, &name, side) {
+                if let Err(e) = handle_conn(
+                    stream,
+                    &engine,
+                    clip.as_ref(),
+                    &secret,
+                    &name,
+                    side,
+                    retention_minutes,
+                ) {
                     log::warn!("connessione {peer}: {e:#}");
                 }
             })?;
@@ -136,6 +145,7 @@ pub(crate) fn handle_conn(
     secret: &[u8],
     name: &str,
     side: crate::protocol::Side,
+    retention_minutes: u32,
 ) -> Result<()> {
     let peer = stream.peer_addr()?;
     let mut stream = stream;
@@ -157,11 +167,11 @@ pub(crate) fn handle_conn(
     else {
         bail!("il client non ha inviato Hello");
     };
-    if version != VERSION {
+    if version != VERSION && version != LEGACY_VERSION {
         bail!("versione del protocollo diversa (client {version}, server {VERSION})");
     }
     writer.send(Msg::Welcome {
-        version: VERSION,
+        version,
         name: name.to_string(),
         side,
     })?;
@@ -173,39 +183,61 @@ pub(crate) fn handle_conn(
         .name("ponte-writer".into())
         .spawn(move || net::writer_loop(writer, rx, epoch))?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    engine.attach(ClientLink {
-        id,
-        tx,
-        addr: peer.ip().to_string(),
-        name: client_name,
-        width,
-        height,
-        stream: Some(close_handle),
-    });
+    let mut files =
+        (version == VERSION).then(|| crate::files::Session::new(tx.clone(), retention_minutes));
+    engine.attach(
+        ClientLink {
+            id,
+            tx,
+            addr: peer.ip().to_string(),
+            name: client_name,
+            width,
+            height,
+            stream: Some(close_handle),
+        },
+        files.as_ref(),
+    );
 
     let result = loop {
-        match reader.read_msg() {
-            Ok(Msg::Leave { along }) => engine.client_left(id, along),
-            Ok(Msg::Clipboard(text)) => {
+        let msg = match reader.read_msg() {
+            Ok(msg) => msg,
+            Err(e) => break Err(e),
+        };
+        let msg = if let Some(files) = &mut files {
+            let Some(msg) = files.handle(msg) else {
+                continue;
+            };
+            msg
+        } else {
+            msg
+        };
+        match msg {
+            Msg::Leave { along } => engine.client_left(id, along),
+            Msg::Clipboard(text) => {
                 if let Some(c) = clip {
                     c.apply_remote(Clip::Text(text));
                 }
             }
-            Ok(Msg::ClipboardImage(png)) => {
+            Msg::ClipboardImage(png) => {
                 if let Some(c) = clip {
                     c.apply_remote(Clip::Image(png));
                 }
             }
-            Ok(Msg::Ping(t)) => engine.send_to(id, Msg::Pong(t)),
-            Ok(Msg::Pong(t)) => {
+            Msg::Ping(t) => engine.send_to(id, Msg::Pong(t)),
+            Msg::Pong(t) => {
                 let rtt = (epoch.elapsed().as_micros() as u64).saturating_sub(t);
                 log::trace!("latenza andata/ritorno {rtt} µs");
                 crate::status::update(|s| s.rtt_us = Some(rtt));
             }
-            Ok(other) => log::debug!("messaggio inatteso dal client: {other:?}"),
-            Err(e) => break Err(e),
+            Msg::FileChunk { .. } | Msg::FileAck { .. } => {
+                break Err(anyhow::anyhow!(
+                    "il peer deve aggiornare Ponte per trasferire file"
+                ));
+            }
+            other => log::debug!("messaggio inatteso dal client: {other:?}"),
         }
     };
+    drop(files);
     engine.detach(id);
     result.map_err(|e| e.context("connessione chiusa"))
 }

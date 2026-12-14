@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use evdev::uinput::{VirtualDevice, VirtualDeviceBuilder};
 use evdev::{
-    AbsInfo, AbsoluteAxisType, AttributeSet, Device, EventType, InputEvent, Key, PropType,
+    AbsInfo, AbsoluteAxisType, AttributeSet, Device, EventType, InputEvent, Key, LedType, PropType,
     RelativeAxisType, UinputAbsSetup,
 };
 
@@ -24,6 +24,7 @@ use crate::server::engine::{Engine, Input};
 
 // EVIOCGRAB = _IOW('E', 0x90, int)
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+const EVIOCGLED: libc::c_ulong = 0x8002_4519; // 2 byte per i LED evdev
 const OWN_PREFIX: &str = "Ponte Virtual";
 
 // ------------------------------------------------------------------ schermo
@@ -136,7 +137,9 @@ pub fn classify(dev: &Device) -> Option<Kind> {
     {
         return Some(Kind::Touchpad);
     }
-    if has(Key::KEY_A) && has(Key::KEY_Z) && has(Key::KEY_SPACE) && has(Key::KEY_ENTER) {
+    let keyboard = has(Key::KEY_A) && has(Key::KEY_Z) && has(Key::KEY_SPACE) && has(Key::KEY_ENTER);
+    let keypad = has(Key::KEY_KP0) && has(Key::KEY_KP1) && has(Key::KEY_KPENTER);
+    if keyboard || keypad {
         return Some(Kind::Keyboard);
     }
     None
@@ -147,6 +150,7 @@ struct DevEntry {
     fd: RawFd,
     kind: Kind,
     grabbed: bool,
+    num_lock_led: bool,
 }
 
 pub struct LinuxPlatform {
@@ -171,8 +175,9 @@ impl LinuxPlatform {
         }
     }
 
-    fn register(&self, path: &Path, fd: RawFd, kind: Kind) {
+    fn register(&self, path: &Path, dev: &Device, kind: Kind) {
         let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let fd = dev.as_raw_fd();
         let want = self.want(kind);
         let grabbed = want && set_grab(fd, true);
         d.push(DevEntry {
@@ -180,6 +185,9 @@ impl LinuxPlatform {
             fd,
             kind,
             grabbed,
+            num_lock_led: dev
+                .supported_leds()
+                .is_some_and(|leds| leds.contains(LedType::LED_NUML)),
         });
     }
 
@@ -233,6 +241,19 @@ impl ServerPlatform for LinuxPlatform {
 
     fn char_for(&self, code: u16, level: Level) -> Option<char> {
         self.keymap.char_for(code, level)
+    }
+
+    fn num_lock(&self) -> Option<bool> {
+        let devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        devices
+            .iter()
+            .filter(|dev| dev.num_lock_led)
+            .find_map(|dev| {
+                let mut leds = [0u8; 2];
+                // SAFETY: fd evdev valido finché il dispositivo è registrato.
+                let ret = unsafe { libc::ioctl(dev.fd, EVIOCGLED, leds.as_mut_ptr()) };
+                (ret >= 0).then_some(leds[0] & 1 != 0)
+            })
     }
 }
 
@@ -303,7 +324,7 @@ fn scan(plat: &Arc<LinuxPlatform>, slot: &Slot) -> usize {
             kind,
             path.display()
         );
-        plat.register(&path, dev.as_raw_fd(), kind);
+        plat.register(&path, &dev, kind);
         let (p, s) = (plat.clone(), slot.clone());
         let spawned = std::thread::Builder::new()
             .name("ponte-evdev".into())

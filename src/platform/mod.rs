@@ -42,6 +42,10 @@ pub trait ServerPlatform: Send + Sync {
     /// Cattura in esclusiva mouse e/o tastiere (Linux: EVIOCGRAB).
     /// Su Windows gli hook decidono evento per evento, quindi è un no-op.
     fn capture(&self, mice: bool, keyboards: bool);
+    /// Stato locale di Bloc Num prima che Ponte catturi la tastiera.
+    fn num_lock(&self) -> Option<bool> {
+        None
+    }
     /// Carattere prodotto dal tasto `code` al `level` dato nel layout di
     /// tastiera di questo PC (None = usare il tasto fisico).
     fn char_for(&self, code: u16, level: Level) -> Option<char> {

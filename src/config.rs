@@ -33,6 +33,8 @@ pub struct Config {
     #[serde(default)]
     pub clipboard: ClipboardConfig,
     #[serde(default)]
+    pub files: FilesConfig,
+    #[serde(default)]
     pub update: UpdateConfig,
 }
 
@@ -117,6 +119,22 @@ impl Default for ClipboardConfig {
     }
 }
 
+pub const DEFAULT_RETENTION_MINUTES: u32 = 15;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilesConfig {
+    pub retention_minutes: u32,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            retention_minutes: DEFAULT_RETENTION_MINUTES,
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
@@ -137,6 +155,9 @@ impl Config {
         }
         if !(0.05..=20.0).contains(&self.server.pointer_speed) {
             bail!("pointer_speed fuori intervallo (0.05..20)");
+        }
+        if self.files.retention_minutes == 0 {
+            bail!("[files] retention_minutes deve essere almeno 1");
         }
         Ok(())
     }
@@ -249,8 +270,12 @@ server = "{server}"        # IP o nome del server, porta opzionale
 enabled = true
 max_bytes = 8388608
 poll_ms = 200
+
+[files]
+retention_minutes = {retention_minutes}   # dopo quanti minuti eliminare i file ricevuti dalla cartella temporanea
 "#,
-        port = DEFAULT_PORT
+        port = DEFAULT_PORT,
+        retention_minutes = DEFAULT_RETENTION_MINUTES,
     )
 }
 
@@ -276,6 +301,7 @@ mod tests {
         c.validate().unwrap();
         assert!(c.clipboard.enabled);
         assert!(c.server.edge_switch);
+        assert_eq!(c.files.retention_minutes, DEFAULT_RETENTION_MINUTES);
     }
 
     #[test]

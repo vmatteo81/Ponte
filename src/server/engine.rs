@@ -34,6 +34,7 @@ pub enum Input {
         dx: i16,
         dy: i16,
     },
+    #[cfg_attr(windows, allow(dead_code))]
     Key {
         code: u16,
         down: bool,
@@ -97,6 +98,8 @@ struct Inner {
     local_buttons: u8,
     remote_buttons: u8,
     kbd_captured: bool,
+    num_lock: bool,
+    num_lock_toggled: bool,
     abs_source: bool,
     last_abs: Option<(i32, i32)>,
     anchor: Option<(i32, i32)>,
@@ -134,7 +137,7 @@ impl Engine {
         let mut g = self.lock();
         let s = &mut *g;
         match ev {
-            Input::Key { code, down, repeat } => self.on_key(s, code, down, repeat),
+            Input::Key { code, down, repeat } => self.on_key(s, code, down, repeat, None),
             Input::Button { button, down } => self.on_button(s, button, down),
             Input::Wheel { dx, dy } => {
                 if s.remote {
@@ -151,7 +154,28 @@ impl Engine {
 
     // ---------------------------------------------------------------- tastiera
 
-    fn on_key(&self, s: &mut Inner, code: u16, down: bool, repeat: bool) -> Verdict {
+    #[cfg(windows)]
+    pub fn windows_key(&self, code: u16, down: bool, repeat: bool, vk: u32) -> Verdict {
+        let num_lock_hint = if crate::keys::keypad_digit(code).is_some() {
+            match vk {
+                0x60..=0x69 => Some(true),                // VK_NUMPAD0..VK_NUMPAD9
+                0x0C | 0x21..=0x28 | 0x2D => Some(false), // Clear, navigazione, Insert
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.on_key(&mut self.lock(), code, down, repeat, num_lock_hint)
+    }
+
+    fn on_key(
+        &self,
+        s: &mut Inner,
+        code: u16,
+        down: bool,
+        repeat: bool,
+        num_lock_hint: Option<bool>,
+    ) -> Verdict {
         if down && !repeat {
             s.pressed.insert(code);
         } else if !down {
@@ -193,8 +217,22 @@ impl Engine {
         }
         if down {
             s.remote_keys.insert(code);
+            if code == crate::keys::KEY_NUMLOCK {
+                if repeat {
+                    return Verdict::Swallow;
+                }
+                s.num_lock = !s.num_lock;
+                s.num_lock_toggled = !s.num_lock_toggled;
+            } else if let Some(enabled) = num_lock_hint {
+                // Il VK riflette il Bloc Num locale, a cui si sommano i toggle remoti.
+                if !s.pressed.contains(crate::keys::KEY_LEFTSHIFT)
+                    && !s.pressed.contains(crate::keys::KEY_RIGHTSHIFT)
+                {
+                    s.num_lock = enabled ^ s.num_lock_toggled;
+                }
+            }
             // Comanda il layout di questo PC: si invia il carattere, non il tasto.
-            if let Some(ch) = self.text_for(&s.pressed, code) {
+            if let Some(ch) = self.text_for(&s.pressed, s.num_lock, code) {
                 send(s, Msg::Text { code, ch });
                 return Verdict::Swallow;
             }
@@ -207,17 +245,20 @@ impl Engine {
 
     /// Carattere da scrivere sul client per `code`, se è digitazione e non
     /// una scorciatoia (Ctrl+C, Alt+F, Win+E… restano tasti fisici).
-    fn text_for(&self, pressed: &KeySet, code: u16) -> Option<char> {
+    fn text_for(&self, pressed: &KeySet, num_lock: bool, code: u16) -> Option<char> {
         use crate::keys::*;
-        if !is_text_key(code) {
-            return None;
-        }
         let any = |a: u16, b: u16| pressed.contains(a) || pressed.contains(b);
         let shift = any(KEY_LEFTSHIFT, KEY_RIGHTSHIFT);
         let ctrl = any(KEY_LEFTCTRL, KEY_RIGHTCTRL);
         let lalt = pressed.contains(KEY_LEFTALT);
         let altgr = pressed.contains(KEY_RIGHTALT) || (ctrl && lalt);
-        if any(KEY_LEFTMETA, KEY_RIGHTMETA) || (!altgr && (ctrl || lalt)) {
+        let meta = any(KEY_LEFTMETA, KEY_RIGHTMETA);
+        if !shift && !ctrl && !lalt && !altgr && !meta && num_lock {
+            if let Some(digit) = keypad_digit(code) {
+                return Some(digit);
+            }
+        }
+        if !is_text_key(code) || meta || (!altgr && (ctrl || lalt)) {
             return None;
         }
         self.platform
@@ -345,6 +386,8 @@ impl Engine {
         log::info!("→ controllo a «{}»", client.name);
         crate::status::phase(crate::status::Phase::Controlling);
         s.return_pos = s.last_abs.or_else(|| self.platform.cursor_pos());
+        s.num_lock = self.platform.num_lock().unwrap_or(true);
+        s.num_lock_toggled = false;
         s.remote = true;
         s.rem = (0.0, 0.0);
         if s.abs_source {
@@ -417,7 +460,7 @@ impl Engine {
 
     // ----------------------------------------------------------- connessioni
 
-    pub fn attach(&self, link: ClientLink) {
+    pub fn attach(&self, link: ClientLink, files: Option<&crate::files::Session>) {
         let mut g = self.lock();
         let s = &mut *g;
         if let Some(old) = s.client.take() {
@@ -427,6 +470,9 @@ impl Engine {
             }
             s.client = None;
             self.go_local(s, Exit::Disconnected);
+        }
+        if let Some(files) = files {
+            files.activate();
         }
         log::info!(
             "client «{}» connesso ({}x{})",
@@ -562,6 +608,7 @@ mod tests {
         captures: Mutex<Vec<(bool, bool)>>,
         /// Layout finto: (tasto, livello) → carattere.
         layout: Vec<(u16, Level, char)>,
+        num_lock: Option<bool>,
     }
 
     impl ServerPlatform for Fake {
@@ -581,6 +628,9 @@ mod tests {
         }
         fn capture(&self, mice: bool, keyboards: bool) {
             self.captures.lock().unwrap().push((mice, keyboards));
+        }
+        fn num_lock(&self) -> Option<bool> {
+            self.num_lock
         }
         fn char_for(&self, code: u16, level: Level) -> Option<char> {
             self.layout
@@ -608,15 +658,18 @@ mod tests {
             },
         );
         let (tx, rx) = unbounded();
-        e.attach(ClientLink {
-            id: 1,
-            tx,
-            name: "c".into(),
-            addr: "10.0.0.2".into(),
-            width: 1280,
-            height: 720,
-            stream: None,
-        });
+        e.attach(
+            ClientLink {
+                id: 1,
+                tx,
+                name: "c".into(),
+                addr: "10.0.0.2".into(),
+                width: 1280,
+                height: 720,
+                stream: None,
+            },
+            None,
+        );
         (fake, e, rx)
     }
 
@@ -842,6 +895,66 @@ mod tests {
                 },
                 Msg::Wheel { dx: 0, dy: 120 }
             ]
+        );
+    }
+
+    #[test]
+    fn keypad_uses_server_num_lock_and_preserves_modified_keys() {
+        let (_f, e, rx) = setup_with(Fake {
+            num_lock: Some(false),
+            ..Fake::default()
+        });
+        key(&e, 70, true);
+        key(&e, 70, false);
+        drain(&rx);
+
+        key(&e, 72, true);
+        key(&e, 72, false);
+        assert_eq!(
+            drain(&rx)[0],
+            Msg::Key {
+                code: 72,
+                down: true
+            }
+        );
+
+        let num_lock = crate::keys::KEY_NUMLOCK;
+        key(&e, num_lock, true);
+        e.input(Input::Key {
+            code: num_lock,
+            down: true,
+            repeat: true,
+        });
+        key(&e, num_lock, false);
+        assert_eq!(drain(&rx).len(), 2);
+
+        for (code, ch) in [
+            (82, '0'),
+            (79, '1'),
+            (80, '2'),
+            (81, '3'),
+            (75, '4'),
+            (76, '5'),
+            (77, '6'),
+            (71, '7'),
+            (72, '8'),
+            (73, '9'),
+        ] {
+            key(&e, code, true);
+            key(&e, code, false);
+            assert_eq!(drain(&rx)[0], Msg::Text { code, ch });
+        }
+
+        key(&e, 29, true);
+        drain(&rx);
+        key(&e, 72, true);
+        key(&e, 72, false);
+        assert_eq!(
+            drain(&rx)[0],
+            Msg::Key {
+                code: 72,
+                down: true
+            }
         );
     }
 

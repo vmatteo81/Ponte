@@ -78,6 +78,16 @@ pub fn is_text_key(code: u16) -> bool {
     matches!(code, 2..=13 | 16..=27 | 30..=41 | 43..=53 | 86)
 }
 
+pub fn keypad_digit(code: u16) -> Option<char> {
+    Some(match code {
+        71..=73 => char::from(b'7' + (code - 71) as u8),
+        75..=77 => char::from(b'4' + (code - 75) as u8),
+        79..=81 => char::from(b'1' + (code - 79) as u8),
+        82 => '0',
+        _ => return None,
+    })
+}
+
 /// Livello (modificatori) con cui un tasto produce un carattere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Level {

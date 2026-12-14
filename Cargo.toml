@@ -27,12 +27,14 @@ rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 spake2 = "0.4"
+tempfile = "3"
 toml = "0.8"
 ureq = { version = "3", features = ["json"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
 libc = "0.2"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 x11rb = { version = "0.13", features = ["xfixes"] }
 xkbcommon-dl = "0.4"
 

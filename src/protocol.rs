@@ -4,10 +4,12 @@
 
 use anyhow::{bail, Result};
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
+pub const LEGACY_VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 24800;
 /// Limite massimo per il testo degli appunti in un singolo messaggio.
 pub const MAX_CLIPBOARD: usize = 16 * 1024 * 1024;
+pub const FILE_CHUNK_SIZE: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -119,6 +121,17 @@ pub enum Msg {
     Clipboard(String),
     /// Immagine negli appunti (es. uno screenshot), codificata PNG.
     ClipboardImage(Vec<u8>),
+    FileChunk {
+        id: u64,
+        offset: u32,
+        total: u32,
+        data: Vec<u8>,
+    },
+    /// Byte ricevuti. Zero indica un rifiuto.
+    FileAck {
+        id: u64,
+        received: u32,
+    },
     Ping(u64),
     Pong(u64),
 }
@@ -137,6 +150,8 @@ mod tag {
     pub const PONG: u8 = 11;
     pub const TEXT: u8 = 12;
     pub const CLIPBOARD_IMAGE: u8 = 13;
+    pub const FILE_CHUNK: u8 = 14;
+    pub const FILE_ACK: u8 = 15;
 }
 
 impl Msg {
@@ -205,6 +220,23 @@ impl Msg {
             Msg::ClipboardImage(png) => {
                 out.push(tag::CLIPBOARD_IMAGE);
                 out.extend_from_slice(png);
+            }
+            Msg::FileChunk {
+                id,
+                offset,
+                total,
+                data,
+            } => {
+                out.push(tag::FILE_CHUNK);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&total.to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            Msg::FileAck { id, received } => {
+                out.push(tag::FILE_ACK);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&received.to_le_bytes());
             }
             Msg::Ping(t) => {
                 out.push(tag::PING);
@@ -282,6 +314,24 @@ impl Msg {
                 }
                 return Ok(Msg::ClipboardImage(rest.to_vec()));
             }
+            tag::FILE_CHUNK => {
+                let id = r.u64()?;
+                let offset = r.u32()?;
+                let total = r.u32()?;
+                if r.0.is_empty() || r.0.len() > FILE_CHUNK_SIZE {
+                    bail!("blocco di trasferimento non valido");
+                }
+                return Ok(Msg::FileChunk {
+                    id,
+                    offset,
+                    total,
+                    data: r.0.to_vec(),
+                });
+            }
+            tag::FILE_ACK => Msg::FileAck {
+                id: r.u64()?,
+                received: r.u32()?,
+            },
             tag::TEXT => {
                 let code = r.u16()?;
                 let v = r.u32()?;
@@ -406,6 +456,16 @@ mod tests {
         roundtrip(Msg::Clipboard("ciao è€ 🚀".into()));
         roundtrip(Msg::Clipboard(String::new()));
         roundtrip(Msg::ClipboardImage(vec![0x89, b'P', b'N', b'G', 0, 255]));
+        roundtrip(Msg::FileChunk {
+            id: 17,
+            offset: 2,
+            total: 5,
+            data: vec![1, 2, 3],
+        });
+        roundtrip(Msg::FileAck {
+            id: 17,
+            received: 5,
+        });
         roundtrip(Msg::Text { code: 39, ch: '@' });
         roundtrip(Msg::Text {
             code: 18, ch: '€'

@@ -10,6 +10,7 @@ mod clipboard;
 mod config;
 mod crypto;
 mod discovery;
+mod files;
 mod firewall;
 mod gui;
 mod instance;
@@ -155,6 +156,9 @@ fn run(cli: Cli) -> Result<()> {
     if engine && !instance::acquire() {
         log::info!("Ponte è già in esecuzione");
         return Ok(());
+    }
+    if engine {
+        files::start_cleanup();
     }
     match cmd {
         Cmd::Gui { minimized } => gui::run(path, minimized),

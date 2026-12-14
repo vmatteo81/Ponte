@@ -12,8 +12,8 @@ use crate::clipboard::{self, Clip, ClipHandle};
 use crate::config::Config;
 use crate::keys::{self, KeySet};
 use crate::net;
-use crate::platform::{self, Injector};
-use crate::protocol::{along_to_frac, frac_to_along, Button, Msg, Side, VERSION};
+use crate::platform::{self, Injector, Rect};
+use crate::protocol::{along_to_frac, frac_to_along, Button, Msg, Side, LEGACY_VERSION, VERSION};
 
 pub struct ClientState {
     inj: Box<dyn Injector>,
@@ -297,22 +297,23 @@ pub(crate) fn session(
             s.detail = format!("connessione a {addr}…");
         }
     });
-    let stream = net::connect(addr)?;
-    let server_ip = stream
-        .peer_addr()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_default();
-    let (mut reader, mut writer) = net::handshake(stream, cfg.secret.as_bytes(), false)?;
     let s = state.inj.screen();
-    writer.send(Msg::Hello {
-        version: VERSION,
-        name: cfg.display_name(),
-        width: s.w as u32,
-        height: s.h as u32,
-    })?;
-    let welcome = reader
-        .read_msg()
-        .context("il server ha rifiutato la connessione (il `secret` è identico sui due PC?)")?;
+    let (mut reader, mut writer, mut server_ip) = greet(cfg, addr, s, VERSION)?;
+    let mut expected = VERSION;
+    let welcome = match reader.read_msg() {
+        Ok(welcome) => welcome,
+        Err(first) => {
+            // Il server v2 chiude il socket appena vede un Hello di versione diversa.
+            if let Ok((old_reader, old_writer, ip)) = greet(cfg, addr, s, LEGACY_VERSION) {
+                (reader, writer, server_ip) = (old_reader, old_writer, ip);
+                expected = LEGACY_VERSION;
+                reader.read_msg()
+            } else {
+                Err(first)
+            }
+            .context("il server ha rifiutato la connessione (il `secret` è identico sui due PC?)")?
+        }
+    };
     let Msg::Welcome {
         version,
         name,
@@ -321,8 +322,8 @@ pub(crate) fn session(
     else {
         bail!("risposta inattesa dal server");
     };
-    if version != VERSION {
-        bail!("versione del protocollo diversa (server {version}, client {VERSION})");
+    if version != expected {
+        bail!("versione del protocollo diversa (server {version}, client {expected})");
     }
     state.side = side;
     log::info!("connesso a «{name}» ({addr}), questo PC è a {side:?} del server");
@@ -339,9 +340,23 @@ pub(crate) fn session(
         .name("ponte-writer".into())
         .spawn(move || net::writer_loop(writer, rx, epoch))?;
     *current.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+    let mut files = (version == VERSION).then(|| {
+        let files = crate::files::Session::new(tx.clone(), cfg.files.retention_minutes);
+        files.activate();
+        files
+    });
 
     loop {
-        match reader.read_msg()? {
+        let msg = reader.read_msg()?;
+        let msg = if let Some(files) = &mut files {
+            let Some(msg) = files.handle(msg) else {
+                continue;
+            };
+            msg
+        } else {
+            msg
+        };
+        match msg {
             Msg::Clipboard(text) => {
                 if let Some(c) = clip {
                     c.apply_remote(Clip::Text(text));
@@ -359,6 +374,27 @@ pub(crate) fn session(
             msg => state.handle(msg, &tx),
         }
     }
+}
+
+fn greet(
+    cfg: &Config,
+    addr: &str,
+    screen: Rect,
+    version: u16,
+) -> Result<(net::FrameReader, net::FrameWriter, String)> {
+    let stream = net::connect(addr)?;
+    let server_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    let (reader, mut writer) = net::handshake(stream, cfg.secret.as_bytes(), false)?;
+    writer.send(Msg::Hello {
+        version,
+        name: cfg.display_name(),
+        width: screen.w as u32,
+        height: screen.h as u32,
+    })?;
+    Ok((reader, writer, server_ip))
 }
 
 #[cfg(test)]

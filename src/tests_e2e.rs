@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::client::{self, ClientState};
 use crate::config::{Config, Mode};
 use crate::platform::{Injector, Rect, ServerPlatform};
-use crate::protocol::{Button, Side};
+use crate::protocol::{Button, Msg, Side, LEGACY_VERSION, VERSION};
 use crate::server::{
     self,
     engine::{Engine, Input, Settings},
@@ -74,6 +74,48 @@ fn wait_until(what: &str, f: impl Fn() -> bool) {
 }
 
 #[test]
+fn client_reconnects_with_the_legacy_protocol() {
+    let secret = "e2e-compatibilita";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let old_server = std::thread::spawn(move || {
+        for expected in [VERSION, LEGACY_VERSION] {
+            let (mut stream, _) = listener.accept().unwrap();
+            crate::net::read_magic(&mut stream).unwrap();
+            let (mut reader, mut writer) =
+                crate::net::handshake(stream, secret.as_bytes(), true).unwrap();
+            assert!(
+                matches!(reader.read_msg().unwrap(), Msg::Hello { version, .. } if version == expected)
+            );
+            if expected == LEGACY_VERSION {
+                writer
+                    .send(Msg::Welcome {
+                        version: expected,
+                        name: "srv".into(),
+                        side: Side::Right,
+                    })
+                    .unwrap();
+                writer
+                    .send(Msg::Enter {
+                        along: 0,
+                        center: true,
+                    })
+                    .unwrap();
+            }
+        }
+    });
+
+    let cfg: Config =
+        toml::from_str(&crate::config::template(Mode::Client, secret, &addr)).unwrap();
+    let log = Arc::new(Mutex::new(Log::default()));
+    let mut state = ClientState::new(Box::new(Rec(log.clone())));
+    let current = Arc::new(Mutex::new(None));
+    let _ = client::session(&cfg, &addr, &mut state, &current, None);
+    old_server.join().unwrap();
+    assert_eq!(log.lock().unwrap().moves[0].0, (1280, 720));
+}
+
+#[test]
 fn server_to_client_over_real_tcp() {
     let secret = "e2e-segreto-di-prova-abcdef";
     let engine = Arc::new(Engine::new(
@@ -92,7 +134,15 @@ fn server_to_client_over_real_tcp() {
     let e = engine.clone();
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let _ = server::handle_conn(stream, &e, None, secret.as_bytes(), "srv", Side::Right);
+        let _ = server::handle_conn(
+            stream,
+            &e,
+            None,
+            secret.as_bytes(),
+            "srv",
+            Side::Right,
+            crate::config::DEFAULT_RETENTION_MINUTES,
+        );
     });
 
     let log = Arc::new(Mutex::new(Log::default()));

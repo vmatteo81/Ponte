@@ -152,6 +152,22 @@ Il testo copiato su un PC è subito disponibile per incollarlo sull'altro, in en
 Win+Shift+S) passano all'altro PC, come PNG fino a `max_bytes`. Si può disattivare tutto con
 `[clipboard] enabled = false`.
 
+## Trasferire file
+
+Trascina i file dal gestore file alla finestra di Ponte sul PC di partenza, nella schermata
+di stato. Appena l'invio è completo, sul PC destinatario si apre la cartella temporanea
+di quell'invio. Puoi riaprirla con **Apri file ricevuti**.
+Puoi inviare fino a **32 file** e **16 MiB complessivi** per volta, in entrambe le direzioni.
+
+Sposta i file che vuoi conservare in un'altra cartella entro **15 minuti** dalla ricezione.
+Alla scadenza Ponte elimina la cartella temporanea e ciò che contiene ancora. Puoi cambiare
+il tempo in **Impostazioni → Opzioni** sul PC destinatario. Se Ponte è chiuso al momento
+della scadenza, ripulisce gli invii scaduti al prossimo avvio.
+
+Su Wayland senza XWayland, copia la selezione nel gestore file e premi **Invia file copiati**
+in Ponte. Il trasferimento usa la connessione cifrata già aperta da Ponte. Aggiorna Ponte
+su entrambi i PC per usare il nuovo protocollo.
+
 ## Configurazione completa
 
 ```toml
@@ -176,6 +192,9 @@ server = "192.168.1.10"         # porta opzionale: "host:24800"
 enabled = true
 max_bytes = 8388608
 poll_ms = 200
+
+[files]
+retention_minutes = 15          # permanenza dei file ricevuti nella cartella temporanea
 ```
 
 Per vedere i nomi dei tasti usabili nelle hotkey: `ponte keys`.

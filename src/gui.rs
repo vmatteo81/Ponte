@@ -56,6 +56,7 @@ pub fn run(path: PathBuf, minimized: bool) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Ponte")
         .with_app_id("ponte")
+        .with_drag_and_drop(true)
         .with_inner_size([580.0, 720.0])
         .with_min_inner_size([480.0, 560.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG) {
@@ -65,10 +66,26 @@ pub fn run(path: PathBuf, minimized: bool) -> anyhow::Result<()> {
         viewport,
         ..Default::default()
     };
+    #[cfg(target_os = "linux")]
+    let (options, native_wayland) = if is_wayland() && x11rb::connect(None).is_ok() {
+        // Il backend Wayland di winit non espone il rilascio di file.
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        let options = eframe::NativeOptions {
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_x11();
+            })),
+            ..options
+        };
+        (options, false)
+    } else {
+        (options, is_wayland())
+    };
+    #[cfg(windows)]
+    let native_wayland = false;
     eframe::run_native(
         "Ponte",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, path, minimized)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, path, minimized, native_wayland)))),
     )
     .map_err(|e| anyhow!("interfaccia grafica non disponibile: {e}"))
 }
@@ -87,6 +104,7 @@ struct Form {
     name: String,
     edge_switch: bool,
     clipboard: bool,
+    file_retention_minutes: u32,
     /// Codice di abbinamento a 6 cifre (solo client).
     code: String,
 }
@@ -106,6 +124,9 @@ struct App {
     ips: (Vec<String>, f64),
     found: Option<Vec<Found>>,
     error: Option<String>,
+    file_send: Option<crossbeam_channel::Receiver<anyhow::Result<usize>>>,
+    file_result: Option<anyhow::Result<String>>,
+    native_wayland: bool,
     copied_at: Option<f64>,
     frames: u32,
     /// Nome del server ricevuto con l'abbinamento.
@@ -162,7 +183,12 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, path: PathBuf, minimized: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        path: PathBuf,
+        minimized: bool,
+        native_wayland: bool,
+    ) -> Self {
         setup_style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         status::on_change(move || ctx.request_repaint());
@@ -197,6 +223,7 @@ impl App {
                 name: config::hostname(),
                 edge_switch: true,
                 clipboard: true,
+                file_retention_minutes: config::DEFAULT_RETENTION_MINUTES,
                 code: String::new(),
             },
             cfg: None,
@@ -207,6 +234,9 @@ impl App {
             ips: (Vec::new(), -100.0),
             found: None,
             error: None,
+            file_send: None,
+            file_result: None,
+            native_wayland,
             copied_at: None,
             frames: 0,
             paired_server: None,
@@ -245,6 +275,7 @@ impl App {
             name: cfg.display_name(),
             edge_switch: cfg.server.edge_switch,
             clipboard: cfg.clipboard.enabled,
+            file_retention_minutes: cfg.files.retention_minutes,
             code: String::new(),
         };
     }
@@ -301,6 +332,7 @@ impl App {
         cfg.server.edge_switch = f.edge_switch;
         cfg.client.server = f.server.trim().to_string();
         cfg.clipboard.enabled = f.clipboard;
+        cfg.files.retention_minutes = f.file_retention_minutes;
         if let Some(n) = &self.paired_server {
             cfg.client.server_name = Some(n.clone());
         }
@@ -868,6 +900,14 @@ impl App {
                 &mut self.form.clipboard,
                 "Condividi gli appunti (copia e incolla tra i PC)",
             );
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Elimina i file ricevuti dopo");
+                ui.add(
+                    egui::DragValue::new(&mut self.form.file_retention_minutes)
+                        .range(1..=u32::MAX)
+                        .suffix(" min"),
+                );
+            });
         });
 
         if let Some(err) = &self.error {
@@ -1168,6 +1208,11 @@ impl App {
                 }
             });
 
+        self.files_card(
+            ui,
+            matches!(st.phase, Phase::Connected | Phase::Controlling),
+        );
+
         if server {
             let now = ui.input(|i| i.time);
             if now - self.fw_checked > 30.0 {
@@ -1345,6 +1390,122 @@ impl App {
                 crate::update::check(true);
             }
         });
+    }
+
+    fn files_card(&mut self, ui: &mut egui::Ui, peer_connected: bool) {
+        if let Some(rx) = &self.file_send {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result.map(|count| format!("{count} file inviati"))),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    Some(Err(anyhow!("invio interrotto")))
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.file_send = None;
+                self.file_result = Some(result);
+            }
+        }
+
+        let connected = crate::files::connected();
+        let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        if !dropped.is_empty() && self.file_send.is_none() {
+            let paths = dropped
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect();
+            self.start_file_send(crate::files::send(paths));
+        }
+
+        section(ui, "Trasferisci file");
+        Frame::new()
+            .fill(if hovering && connected {
+                pal::CARD_HOVER
+            } else {
+                pal::CARD
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if hovering && connected {
+                    pal::CYAN
+                } else {
+                    pal::BORDER
+                },
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.file_send.is_some() {
+                    ui.label("Invio in corso…");
+                } else if connected {
+                    ui.label(if self.native_wayland {
+                        "Copia i file dal gestore file e premi «Invia file copiati»."
+                    } else {
+                        "Trascina qui i file da inviare all'altro PC."
+                    });
+                    hint(
+                        ui,
+                        format!(
+                            "Fino a {} file, {} MiB in totale.",
+                            crate::files::MAX_FILES,
+                            crate::files::MAX_MIB
+                        ),
+                    );
+                } else if peer_connected {
+                    hint(ui, "Aggiorna Ponte sull'altro PC per inviare file.");
+                } else {
+                    hint(ui, "Collega l'altro PC per inviare file.");
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            connected && self.file_send.is_none(),
+                            egui::Button::new("Invia file copiati"),
+                        )
+                        .clicked()
+                    {
+                        self.start_file_send(crate::files::send_copied());
+                    }
+                    if ui.button("Apri file ricevuti").clicked() {
+                        if let Err(e) = crate::files::open_received() {
+                            self.file_result = Some(Err(e));
+                        }
+                    }
+                });
+                if let Some(result) = &self.file_result {
+                    match result {
+                        Ok(message) => {
+                            ui.label(RichText::new(message).color(pal::GREEN));
+                        }
+                        Err(error) => {
+                            ui.label(RichText::new(format!("{error:#}")).color(pal::AMBER));
+                        }
+                    }
+                }
+                if let Some(received) = crate::files::last_received() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} file ricevuti. Sposta quelli da conservare entro {} min.",
+                            received.count,
+                            received.minutes_left()
+                        ))
+                        .color(pal::AMBER),
+                    );
+                }
+            });
+    }
+
+    fn start_file_send(
+        &mut self,
+        result: anyhow::Result<crossbeam_channel::Receiver<anyhow::Result<usize>>>,
+    ) {
+        self.file_result = None;
+        match result {
+            Ok(rx) => self.file_send = Some(rx),
+            Err(error) => self.file_result = Some(Err(error)),
+        }
     }
 }
 
