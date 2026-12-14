@@ -9,7 +9,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -26,7 +26,7 @@ pub struct Release {
     pub page: String,
     pub asset_name: String,
     pub asset_url: String,
-    pub sums_url: Option<String>,
+    pub sums_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,14 +45,50 @@ pub enum State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Idle);
+static STATE_CHANGED: Condvar = Condvar::new();
+struct ServerAnnouncement {
+    latest: Option<(u64, u64, u64)>,
+    running: bool,
+}
+
+static ANNOUNCED: Mutex<ServerAnnouncement> = Mutex::new(ServerAnnouncement {
+    latest: None,
+    running: false,
+});
 
 pub fn state() -> State {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn set(s: State) {
+    let finished = !busy(&s);
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    if finished {
+        STATE_CHANGED.notify_all();
+    }
     crate::status::update(|_| {}); // ridisegna la finestra
+}
+
+fn busy(state: &State) -> bool {
+    matches!(
+        state,
+        State::Checking | State::Downloading { .. } | State::Installing(_)
+    )
+}
+
+fn begin(next: State, wait: bool) -> bool {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if wait {
+        state = STATE_CHANGED
+            .wait_while(state, |value| busy(value))
+            .unwrap_or_else(|e| e.into_inner());
+    } else if busy(&state) {
+        return false;
+    }
+    *state = next;
+    drop(state);
+    crate::status::update(|_| {});
+    true
 }
 
 #[derive(Deserialize)]
@@ -107,7 +143,15 @@ fn agent() -> ureq::Agent {
 }
 
 fn fetch_latest() -> Result<Option<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    fetch_release(None)
+}
+
+fn fetch_release(version: Option<&str>) -> Result<Option<Release>> {
+    let lookup = match version {
+        Some(version) => format!("tags/v{version}"),
+        None => "latest".into(),
+    };
+    let url = format!("https://api.github.com/repos/{REPO}/releases/{lookup}");
     let rel: GhRelease = agent()
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -115,7 +159,16 @@ fn fetch_latest() -> Result<Option<Release>> {
         .context("impossibile contattare GitHub")?
         .body_mut()
         .read_json()?;
-    if rel.draft || rel.prerelease || !is_newer(&rel.tag_name, CURRENT) {
+    release_for_platform(rel, version)
+}
+
+fn release_for_platform(rel: GhRelease, requested: Option<&str>) -> Result<Option<Release>> {
+    let version = rel.tag_name.trim_start_matches('v');
+    if rel.draft
+        || rel.prerelease
+        || !is_newer(version, CURRENT)
+        || requested.is_some_and(|requested| rel.tag_name != format!("v{requested}"))
+    {
         return Ok(None);
     }
     let suffix =
@@ -125,27 +178,31 @@ fn fetch_latest() -> Result<Option<Release>> {
         .iter()
         .find(|a| a.name.ends_with(suffix))
         .with_context(|| format!("la release {} non contiene il file {suffix}", rel.tag_name))?;
-    let sums = rel.assets.iter().find(|a| a.name == "SHA256SUMS.txt");
+    let sums = rel
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .context("SHA256SUMS.txt assente dalla release")?;
     Ok(Some(Release {
-        version: rel.tag_name.trim_start_matches('v').to_string(),
+        version: version.to_string(),
         page: rel.html_url,
         asset_name: asset.name.clone(),
         asset_url: asset.browser_download_url.clone(),
-        sums_url: sums.map(|a| a.browser_download_url.clone()),
+        sums_url: sums.browser_download_url.clone(),
     }))
 }
 
 /// Controlla se c'è una nuova versione (in background). Con `manual` gli
 /// errori vengono mostrati; il controllo automatico fallisce in silenzio.
 pub fn check(manual: bool) {
-    if matches!(
-        state(),
-        State::Checking | State::Downloading { .. } | State::Installing(_)
-    ) {
+    if !begin(State::Checking, false) {
         return;
     }
-    set(State::Checking);
-    std::thread::spawn(move || match fetch_latest() {
+    std::thread::spawn(move || report_check(fetch_latest(), manual));
+}
+
+fn report_check(result: Result<Option<Release>>, manual: bool) {
+    match result {
         Ok(Some(r)) => {
             log::info!("nuova versione disponibile: {}", r.version);
             set(State::Available(r));
@@ -159,7 +216,68 @@ pub fn check(manual: bool) {
                 State::Idle
             });
         }
+    }
+}
+
+fn announced_version(version: &str, current: &str) -> Option<(u64, u64, u64)> {
+    let (major, minor, patch) = parse_version(version)?;
+    (version == format!("{major}.{minor}.{patch}") && is_newer(version, current))
+        .then_some((major, minor, patch))
+}
+
+/// Il server fornisce soltanto la versione. L'asset e il checksum arrivano da GitHub.
+pub fn on_server_version(version: &str, config: &crate::config::UpdateConfig) {
+    if !config.auto_check {
+        return;
+    }
+    let Some(newer) = announced_version(version, CURRENT) else {
+        return;
+    };
+    let mut last = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+    if last.latest.is_some_and(|previous| previous >= newer) {
+        return;
+    }
+    last.latest = Some(newer);
+    if last.running {
+        return;
+    }
+    last.running = true;
+    drop(last);
+
+    let install = config.follow_server;
+    std::thread::spawn(move || {
+        let mut current = newer;
+        loop {
+            let (major, minor, patch) = current;
+            let version = format!("{major}.{minor}.{patch}");
+            check_server_release(&version, install);
+
+            let mut last = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(newer) = last.latest.filter(|&version| version > current) {
+                current = newer;
+            } else {
+                last.running = false;
+                break;
+            }
+        }
     });
+}
+
+fn check_server_release(version: &str, install: bool) {
+    begin(State::Checking, true);
+    if !install {
+        report_check(fetch_latest(), false);
+        return;
+    }
+    match fetch_release(Some(version)) {
+        Ok(Some(release)) => install_and_restart(release),
+        Ok(None) => set(State::Failed(format!(
+            "versione {version} del server non disponibile come release stabile"
+        ))),
+        Err(e) => set(State::Failed(format!(
+            "impossibile verificare la versione {version} del server: {e:#}"
+        ))),
+    }
 }
 
 /// Controllo all'avvio e poi periodico.
@@ -186,17 +304,21 @@ fn expected_sha(sums_url: &str, name: &str) -> Result<String> {
         .with_context(|| format!("{name} non presente in SHA256SUMS.txt"))
 }
 
-fn download(rel: &Release) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("ponte-update");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(&rel.asset_name);
+fn download(rel: &Release) -> Result<(tempfile::TempDir, PathBuf)> {
+    let want = expected_sha(&rel.sums_url, &rel.asset_name)?;
+    let filename = Path::new(&rel.asset_name);
+    if filename.file_name() != Some(filename.as_os_str()) {
+        bail!("nome del file di aggiornamento non valido");
+    }
+    let dir = tempfile::Builder::new().prefix("ponte-update-").tempdir()?;
+    let path = dir.path().join(filename);
     let mut resp = agent()
         .get(&rel.asset_url)
         .call()
         .context("download non riuscito")?;
     let total = resp.body().content_length().unwrap_or(0);
     let mut reader = resp.body_mut().as_reader();
-    let mut file = std::fs::File::create(&path)?;
+    let mut file = std::fs::File::create_new(&path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = 0u64;
@@ -217,37 +339,46 @@ fn download(rel: &Release) -> Result<PathBuf> {
     file.flush()?;
     drop(file);
     let got = hex::encode(hasher.finalize());
-    match &rel.sums_url {
-        Some(url) => {
-            let want = expected_sha(url, &rel.asset_name)?;
-            if got != want {
-                let _ = std::fs::remove_file(&path);
-                bail!("il file scaricato è corrotto (SHA-256 diverso): riprova");
-            }
-        }
-        None => log::warn!("SHA256SUMS.txt assente: file non verificato"),
+    if got != want {
+        bail!("il file scaricato è corrotto (SHA-256 diverso): riprova");
     }
-    Ok(path)
+    Ok((dir, path))
 }
 
 /// Scarica e installa la release, poi riavvia Ponte.
 pub fn install(rel: Release) {
-    std::thread::spawn(move || {
-        let res = download(&rel).and_then(|path| {
-            set(State::Installing(rel.version.clone()));
-            apply(&path)
-        });
-        match res {
-            Ok(exe) => {
-                log::info!("aggiornato alla versione {}: riavvio", rel.version);
-                crate::instance::restart_with(exe);
-            }
-            Err(e) => {
-                log::error!("aggiornamento non riuscito: {e:#}");
-                set(State::Failed(format!("{e:#}")));
-            }
-        }
+    if begin(
+        State::Downloading {
+            version: rel.version.clone(),
+            done: 0,
+            total: 0,
+        },
+        false,
+    ) {
+        std::thread::spawn(move || install_and_restart(rel));
+    }
+}
+
+fn install_and_restart(rel: Release) {
+    let result = download(&rel).and_then(|(dir, path)| {
+        set(State::Installing(rel.version.clone()));
+        let exe = apply_download(dir, &path)?;
+        log::info!("aggiornato alla versione {}: riavvio", rel.version);
+        crate::instance::restart_with(exe).context("impossibile riavviare Ponte aggiornato")
     });
+    if let Err(e) = result {
+        log::error!("aggiornamento non riuscito: {e:#}");
+        set(State::Failed(format!("{e:#}")));
+    }
+}
+
+fn apply_download(dir: tempfile::TempDir, path: &Path) -> Result<PathBuf> {
+    let result = apply(path);
+    if result.is_err() && cfg!(target_os = "linux") {
+        // Il messaggio di errore può indicare il percorso da installare a mano.
+        let _ = dir.keep();
+    }
+    result
 }
 
 /// Applica il file scaricato e restituisce l'eseguibile da avviare.
@@ -323,9 +454,9 @@ pub fn update_cli() -> Result<()> {
         return Ok(());
     };
     println!("Scarico la versione {}…", rel.version);
-    let path = download(&rel)?;
+    let (dir, path) = download(&rel)?;
     println!("Installo…");
-    apply(&path)?;
+    apply_download(dir, &path)?;
     println!("Aggiornato alla versione {}. Riavvia Ponte.", rel.version);
     Ok(())
 }
@@ -345,5 +476,59 @@ mod tests {
         assert!(!is_newer("v0.3.0", "0.3.0"));
         assert!(!is_newer("v0.2.9", "0.3.0"));
         assert!(!is_newer("boh", "0.3.0"));
+    }
+
+    #[test]
+    fn server_announcements_require_a_newer_stable_version_number() {
+        assert_eq!(announced_version("1.2.3", "1.2.2"), Some((1, 2, 3)));
+        for invalid in [
+            "1.2.2",
+            "1.2.1",
+            "1.3",
+            "v1.3.0",
+            "1.3.0-beta",
+            "1.3.0+build",
+            "../latest",
+        ] {
+            assert_eq!(announced_version(invalid, "1.2.2"), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn server_updates_require_the_exact_published_release_and_checksum() {
+        let Some(suffix) = asset_suffix() else { return };
+        let fixture = |tag: &str, draft, prerelease, checksum| {
+            let mut assets = vec![GhAsset {
+                name: format!("ponte{suffix}"),
+                browser_download_url: "https://example.test/ponte".into(),
+            }];
+            if checksum {
+                assets.push(GhAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: "https://example.test/sums".into(),
+                });
+            }
+            GhRelease {
+                tag_name: tag.into(),
+                html_url: "https://example.test/release".into(),
+                draft,
+                prerelease,
+                assets,
+            }
+        };
+        let requested = Some("99.1.2");
+        let release = release_for_platform(fixture("v99.1.2", false, false, true), requested)
+            .unwrap()
+            .unwrap();
+        assert_eq!(release.version, "99.1.2");
+        assert_eq!(release.sums_url, "https://example.test/sums");
+        for release in [
+            fixture("v99.1.3", false, false, true),
+            fixture("v99.1.2", true, false, true),
+            fixture("v99.1.2", false, true, true),
+        ] {
+            assert!(release_for_platform(release, requested).unwrap().is_none());
+        }
+        assert!(release_for_platform(fixture("v99.1.2", false, false, false), requested).is_err());
     }
 }

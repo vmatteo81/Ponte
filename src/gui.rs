@@ -105,6 +105,7 @@ struct Form {
     edge_switch: bool,
     clipboard: bool,
     file_retention_minutes: u32,
+    follow_server: bool,
     /// Codice di abbinamento a 6 cifre (solo client).
     code: String,
 }
@@ -224,6 +225,7 @@ impl App {
                 edge_switch: true,
                 clipboard: true,
                 file_retention_minutes: config::DEFAULT_RETENTION_MINUTES,
+                follow_server: false,
                 code: String::new(),
             },
             cfg: None,
@@ -276,6 +278,7 @@ impl App {
             edge_switch: cfg.server.edge_switch,
             clipboard: cfg.clipboard.enabled,
             file_retention_minutes: cfg.files.retention_minutes,
+            follow_server: cfg.update.follow_server,
             code: String::new(),
         };
     }
@@ -333,6 +336,7 @@ impl App {
         cfg.client.server = f.server.trim().to_string();
         cfg.clipboard.enabled = f.clipboard;
         cfg.files.retention_minutes = f.file_retention_minutes;
+        cfg.update.follow_server = f.follow_server;
         if let Some(n) = &self.paired_server {
             cfg.client.server_name = Some(n.clone());
         }
@@ -450,9 +454,8 @@ impl App {
 }
 
 fn restart() {
-    match std::env::current_exe() {
-        Ok(exe) => crate::instance::restart_with(exe),
-        Err(_) => std::process::exit(0),
+    if let Err(e) = std::env::current_exe().and_then(crate::instance::restart_with) {
+        log::error!("impossibile riavviare Ponte: {e}");
     }
 }
 
@@ -908,6 +911,12 @@ impl App {
                         .suffix(" min"),
                 );
             });
+            if self.form.mode == Mode::Client {
+                ui.checkbox(
+                    &mut self.form.follow_server,
+                    "Aggiorna automaticamente quando si aggiorna il server",
+                );
+            }
         });
 
         if let Some(err) = &self.error {

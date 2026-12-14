@@ -13,7 +13,9 @@ use crate::config::Config;
 use crate::keys::{self, KeySet};
 use crate::net;
 use crate::platform::{self, Injector, Rect};
-use crate::protocol::{along_to_frac, frac_to_along, Button, Msg, Side, LEGACY_VERSION, VERSION};
+use crate::protocol::{
+    along_to_frac, frac_to_along, Button, Msg, Side, LEGACY_VERSION, VERSION, VERSION_WITH_FILES,
+};
 
 pub struct ClientState {
     inj: Box<dyn Injector>,
@@ -300,24 +302,25 @@ pub(crate) fn session(
     let s = state.inj.screen();
     let (mut reader, mut writer, mut server_ip) = greet(cfg, addr, s, VERSION)?;
     let mut expected = VERSION;
-    let welcome = match reader.read_msg() {
-        Ok(welcome) => welcome,
-        Err(first) => {
-            // Il server v2 chiude il socket appena vede un Hello di versione diversa.
-            if let Ok((old_reader, old_writer, ip)) = greet(cfg, addr, s, LEGACY_VERSION) {
-                (reader, writer, server_ip) = (old_reader, old_writer, ip);
-                expected = LEGACY_VERSION;
-                reader.read_msg()
-            } else {
-                Err(first)
+    let welcome =
+        loop {
+            match reader.read_msg() {
+                Ok(welcome) => break welcome,
+                Err(_) if expected > LEGACY_VERSION => {
+                    // I server precedenti chiudono il socket quando ricevono una versione sconosciuta.
+                    expected -= 1;
+                    (reader, writer, server_ip) = greet(cfg, addr, s, expected)?;
+                }
+                Err(e) => return Err(e).context(
+                    "il server ha rifiutato la connessione (il `secret` è identico sui due PC?)",
+                ),
             }
-            .context("il server ha rifiutato la connessione (il `secret` è identico sui due PC?)")?
-        }
-    };
+        };
     let Msg::Welcome {
         version,
         name,
         side,
+        release,
     } = welcome
     else {
         bail!("risposta inattesa dal server");
@@ -340,11 +343,14 @@ pub(crate) fn session(
         .name("ponte-writer".into())
         .spawn(move || net::writer_loop(writer, rx, epoch))?;
     *current.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
-    let mut files = (version == VERSION).then(|| {
+    let mut files = (version >= VERSION_WITH_FILES).then(|| {
         let files = crate::files::Session::new(tx.clone(), cfg.files.retention_minutes);
         files.activate();
         files
     });
+    if let Some(release) = release {
+        crate::update::on_server_version(&release, &cfg.update);
+    }
 
     loop {
         let msg = reader.read_msg()?;

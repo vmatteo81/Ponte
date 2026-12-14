@@ -47,11 +47,16 @@ fn yes() -> bool {
 pub struct UpdateConfig {
     /// Controlla da solo se su GitHub c'è una versione nuova.
     pub auto_check: bool,
+    /// Sul client, installa la release pubblicata annunciata dal server.
+    pub follow_server: bool,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
-        Self { auto_check: true }
+        Self {
+            auto_check: true,
+            follow_server: false,
+        }
     }
 }
 

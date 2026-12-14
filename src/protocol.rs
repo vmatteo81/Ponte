@@ -4,7 +4,9 @@
 
 use anyhow::{bail, Result};
 
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = VERSION_WITH_SERVER_RELEASE;
+pub const VERSION_WITH_SERVER_RELEASE: u16 = 4;
+pub const VERSION_WITH_FILES: u16 = 3;
 pub const LEGACY_VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 24800;
 /// Limite massimo per il testo degli appunti in un singolo messaggio.
@@ -83,6 +85,7 @@ pub enum Msg {
         version: u16,
         name: String,
         side: Side,
+        release: Option<String>,
     },
     /// server → client: il cursore entra nel client. `along` è la posizione
     /// lungo il bordo (0..=65535). Con `center` il cursore va al centro.
@@ -173,11 +176,15 @@ impl Msg {
                 version,
                 name,
                 side,
+                release,
             } => {
                 out.push(tag::WELCOME);
                 out.extend_from_slice(&version.to_le_bytes());
                 out.push(*side as u8);
                 put_str(out, name);
+                if *version >= VERSION_WITH_SERVER_RELEASE {
+                    put_str(out, release.as_deref().unwrap_or_default());
+                }
             }
             Msg::Enter { along, center } => {
                 out.push(tag::ENTER);
@@ -268,10 +275,17 @@ impl Msg {
                     Some(s) => s,
                     None => bail!("lato non valido"),
                 };
+                let name = r.str()?;
+                let release = if version >= VERSION_WITH_SERVER_RELEASE {
+                    Some(r.str()?)
+                } else {
+                    None
+                };
                 Msg::Welcome {
                     version,
                     side,
-                    name: r.str()?,
+                    name,
+                    release,
                 }
             }
             tag::ENTER => Msg::Enter {
@@ -437,6 +451,13 @@ mod tests {
             version: 1,
             name: "fisso".into(),
             side: Side::Top,
+            release: None,
+        });
+        roundtrip(Msg::Welcome {
+            version: VERSION,
+            name: "fisso".into(),
+            side: Side::Top,
+            release: Some("1.2.3".into()),
         });
         roundtrip(Msg::Enter {
             along: 1234,

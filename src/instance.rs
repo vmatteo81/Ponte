@@ -81,9 +81,10 @@ fn notify() -> bool {
 }
 
 /// Riavvia Ponte (stessi argomenti, finestra visibile) e termina questo processo.
-pub fn restart_with(exe: std::path::PathBuf) -> ! {
-    let _ = std::process::Command::new(exe)
+pub fn restart_with(exe: std::path::PathBuf) -> std::io::Result<()> {
+    std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
         .env(RESTART_ENV, "1")
-        .spawn();
+        .spawn()?;
     std::process::exit(0);
 }

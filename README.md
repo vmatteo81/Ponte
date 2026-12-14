@@ -44,6 +44,14 @@ chiedendo la password nella finestra di sistema. Il file scaricato è verificato
 pubblicato nella Release. Da terminale: `ponte update`. Per disattivare il controllo:
 `[update] auto_check = false`.
 
+Quando il server si ricollega con una versione più recente, Ponte avvia subito un
+controllo sul client. Per installare e riavviare il client automaticamente, attiva
+**Aggiorna automaticamente quando si aggiorna il server** nelle impostazioni del
+client. Ponte scarica la release stabile corrispondente alla versione del server
+da GitHub e ne verifica lo SHA-256 prima di installarla. Su Linux l'installazione
+richiede l'autorizzazione di sistema. Entrambi i PC devono avere almeno Ponte 0.5.3
+per scambiarsi l'annuncio.
+
 ### 2. Configura (con la finestra)
 
 Avvia Ponte (doppio clic su `ponte.exe`, oppure **Ponte** dal menu applicazioni su Linux).
@@ -195,6 +203,10 @@ poll_ms = 200
 
 [files]
 retention_minutes = 15          # permanenza dei file ricevuti nella cartella temporanea
+
+[update]
+auto_check = true
+follow_server = false           # sul client, installa la release annunciata dal server
 ```
 
 Per vedere i nomi dei tasti usabili nelle hotkey: `ponte keys`.

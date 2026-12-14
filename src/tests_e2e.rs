@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::client::{self, ClientState};
 use crate::config::{Config, Mode};
 use crate::platform::{Injector, Rect, ServerPlatform};
-use crate::protocol::{Button, Msg, Side, LEGACY_VERSION, VERSION};
+use crate::protocol::{Button, Msg, Side, LEGACY_VERSION, VERSION, VERSION_WITH_FILES};
 use crate::server::{
     self,
     engine::{Engine, Input, Settings},
@@ -79,7 +79,7 @@ fn client_reconnects_with_the_legacy_protocol() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let old_server = std::thread::spawn(move || {
-        for expected in [VERSION, LEGACY_VERSION] {
+        for expected in [VERSION, VERSION_WITH_FILES, LEGACY_VERSION] {
             let (mut stream, _) = listener.accept().unwrap();
             crate::net::read_magic(&mut stream).unwrap();
             let (mut reader, mut writer) =
@@ -93,6 +93,7 @@ fn client_reconnects_with_the_legacy_protocol() {
                         version: expected,
                         name: "srv".into(),
                         side: Side::Right,
+                        release: None,
                     })
                     .unwrap();
                 writer

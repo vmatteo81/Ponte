@@ -11,7 +11,9 @@ use crate::clipboard::{self, Clip, ClipHandle};
 use crate::config::Config;
 use crate::net;
 use crate::platform;
-use crate::protocol::{Msg, LEGACY_VERSION, VERSION};
+use crate::protocol::{
+    Msg, LEGACY_VERSION, VERSION, VERSION_WITH_FILES, VERSION_WITH_SERVER_RELEASE,
+};
 use engine::{ClientLink, Engine, Settings};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -167,13 +169,15 @@ pub(crate) fn handle_conn(
     else {
         bail!("il client non ha inviato Hello");
     };
-    if version != VERSION && version != LEGACY_VERSION {
+    if !(LEGACY_VERSION..=VERSION).contains(&version) {
         bail!("versione del protocollo diversa (client {version}, server {VERSION})");
     }
     writer.send(Msg::Welcome {
         version,
         name: name.to_string(),
         side,
+        release: (version >= VERSION_WITH_SERVER_RELEASE)
+            .then(|| crate::update::CURRENT.to_string()),
     })?;
     log::debug!("handshake ok con {peer}");
 
@@ -183,8 +187,8 @@ pub(crate) fn handle_conn(
         .name("ponte-writer".into())
         .spawn(move || net::writer_loop(writer, rx, epoch))?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut files =
-        (version == VERSION).then(|| crate::files::Session::new(tx.clone(), retention_minutes));
+    let mut files = (version >= VERSION_WITH_FILES)
+        .then(|| crate::files::Session::new(tx.clone(), retention_minutes));
     engine.attach(
         ClientLink {
             id,
