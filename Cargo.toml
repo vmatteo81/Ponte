@@ -36,11 +36,15 @@ evdev = "0.12"
 libc = "0.2"
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 x11rb = { version = "0.13", features = ["xfixes"] }
-xkbcommon-dl = "0.4"
+xkbcommon-dl = { version = "0.4", features = ["x11"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",
@@ -67,7 +71,7 @@ maintainer = "Matteo Valenti"
 copyright = "2026, Matteo Valenti"
 section = "utils"
 priority = "optional"
-depends = "$auto"
+depends = "$auto, libxkbcommon-x11-0"
 extended-description = """\
 Ponte collega due PC (Linux e Windows) via rete locale: muovi mouse e tastiera \
 del server sul client oltrepassando il bordo dello schermo e copia/incolla testo \

@@ -27,6 +27,8 @@ pub struct Status {
     /// Dettaglio (indirizzo, messaggio d'errore, ...).
     pub detail: String,
     pub rtt_us: Option<u64>,
+    /// Lato del client comunicato dal server (solo sul client).
+    pub side: Option<crate::protocol::Side>,
     /// Porta TCP effettiva del server.
     pub listen_port: Option<u16>,
 }
@@ -37,6 +39,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     peer_addr: String::new(),
     detail: String::new(),
     rtt_us: None,
+    side: None,
     listen_port: None,
 });
 static LOGS: Mutex<VecDeque<(log::Level, String)>> = Mutex::new(VecDeque::new());

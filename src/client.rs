@@ -329,10 +329,14 @@ pub(crate) fn session(
         bail!("versione del protocollo diversa (server {version}, client {expected})");
     }
     state.side = side;
-    log::info!("connesso a «{name}» ({addr}), questo PC è a {side:?} del server");
+    let server_release = release
+        .as_deref()
+        .map_or_else(String::new, |v| format!(" v{v}"));
+    log::info!("connesso a «{name}»{server_release} ({addr}), questo PC è a {side:?} del server");
     crate::status::update(|s| {
         s.phase = crate::status::Phase::Connected;
         s.peer = name;
+        s.side = Some(side);
         s.peer_addr = server_ip;
         s.detail = addr.to_string();
     });

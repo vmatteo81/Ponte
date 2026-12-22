@@ -57,18 +57,19 @@ pub const KEY_PAUSE: u16 = 119;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
 
+pub const MODIFIERS: [u16; 8] = [
+    KEY_LEFTCTRL,
+    KEY_LEFTSHIFT,
+    KEY_RIGHTSHIFT,
+    KEY_LEFTALT,
+    KEY_RIGHTCTRL,
+    KEY_RIGHTALT,
+    KEY_LEFTMETA,
+    KEY_RIGHTMETA,
+];
+
 pub fn is_modifier(code: u16) -> bool {
-    matches!(
-        code,
-        KEY_LEFTCTRL
-            | KEY_LEFTSHIFT
-            | KEY_RIGHTSHIFT
-            | KEY_LEFTALT
-            | KEY_RIGHTCTRL
-            | KEY_RIGHTALT
-            | KEY_LEFTMETA
-            | KEY_RIGHTMETA
-    )
+    MODIFIERS.contains(&code)
 }
 
 /// Tasti del blocco principale che producono un carattere (cifre, lettere,
@@ -218,6 +219,13 @@ pub fn code_from_name(name: &str) -> Option<u16> {
 
 pub fn all_names() -> impl Iterator<Item = &'static str> {
     NAMES.iter().map(|(n, _)| *n)
+}
+
+pub fn name_from_code(code: u16) -> Option<&'static str> {
+    NAMES
+        .iter()
+        .find(|(_, c)| *c == code)
+        .map(|(name, _)| *name)
 }
 
 /// Come iniettare un tasto su Windows.

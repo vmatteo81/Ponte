@@ -14,26 +14,50 @@ use eframe::egui::{
 
 use crate::config::{self, Config, Mode};
 use crate::discovery::{self, Found};
+use crate::glass::{self, palette as pal};
+use crate::liquid;
 use crate::protocol::Side;
 use crate::status::{self, Phase};
 
 const LOGO_PNG: &[u8] = include_bytes!("../assets/ponte-256.png");
+const PREVIEW_SECRET: &str = "ponte-anteprima-00000000";
 
-mod pal {
-    use eframe::egui::Color32;
-    pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0D, 0x24);
-    pub const PANEL: Color32 = Color32::from_rgb(0x10, 0x14, 0x36);
-    pub const CARD: Color32 = Color32::from_rgb(0x16, 0x1B, 0x45);
-    pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x23, 0x56);
-    pub const BORDER: Color32 = Color32::from_rgb(0x2A, 0x30, 0x63);
-    pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEA, 0xFF);
-    pub const MUTED: Color32 = Color32::from_rgb(0x9C, 0xA2, 0xCC);
-    pub const VIOLET: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
-    pub const INDIGO: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
-    pub const CYAN: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
-    pub const GREEN: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
-    pub const AMBER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
-    pub const RED: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
+pub fn preview_enabled() -> bool {
+    interactive_preview() || std::env::var_os("PONTE_SCREENSHOT").is_some()
+}
+
+fn interactive_preview() -> bool {
+    std::env::var("PONTE_PREVIEW").as_deref() == Ok("1")
+}
+
+fn window_backdrop(_cc: &eframe::CreationContext<'_>) -> liquid::Backdrop {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        match _cc.window_handle().map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => {
+                if crate::platform::windows::enable_backdrop(handle.hwnd.get() as _) {
+                    return liquid::Backdrop::Blurred;
+                }
+            }
+            _ => log::info!("Sfondo acrilico DWM non disponibile: HWND assente"),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if gnome_blur() {
+        return liquid::Backdrop::Blurred;
+    }
+    liquid::Backdrop::Plain
+}
+
+/// L'estensione «Vetro di Ponte» sta sfocando lo schermo dietro la finestra?
+/// Finché è attiva tiene un file nella cartella di sessione.
+#[cfg(target_os = "linux")]
+fn gnome_blur() -> bool {
+    std::env::var("PONTE_BLUR").as_deref() == Ok("1")
+        || std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|dir| std::path::Path::new(&dir).join("ponte-vetro").exists())
 }
 
 /// C'è un display su cui aprire la finestra?
@@ -55,6 +79,8 @@ fn is_wayland() -> bool {
 pub fn run(path: PathBuf, minimized: bool) -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Ponte")
+        .with_transparent(true)
+        .with_decorations(false)
         .with_app_id("ponte")
         .with_drag_and_drop(true)
         .with_inner_size([580.0, 720.0])
@@ -67,7 +93,7 @@ pub fn run(path: PathBuf, minimized: bool) -> anyhow::Result<()> {
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
-    let (options, native_wayland) = if is_wayland() && x11rb::connect(None).is_ok() {
+    let (options, native_wayland) = if is_wayland() && can_use_xwayland() {
         // Il backend Wayland di winit non espone il rilascio di file.
         use winit::platform::x11::EventLoopBuilderExtX11;
         let options = eframe::NativeOptions {
@@ -88,6 +114,13 @@ pub fn run(path: PathBuf, minimized: bool) -> anyhow::Result<()> {
         Box::new(move |cc| Ok(Box::new(App::new(cc, path, minimized, native_wayland)))),
     )
     .map_err(|e| anyhow!("interfaccia grafica non disponibile: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn can_use_xwayland() -> bool {
+    std::env::var_os("DISPLAY").is_some()
+        && xkbcommon_dl::x11::xkbcommon_x11_option().is_some()
+        && x11rb::connect(None).is_ok()
 }
 
 #[derive(PartialEq)]
@@ -116,6 +149,8 @@ struct App {
     path: PathBuf,
     view: View,
     logo: egui::TextureHandle,
+    glass_program: Option<std::sync::Arc<liquid::Program>>,
+    preview: bool,
     form: Form,
     cfg: Option<Config>,
     started: bool,
@@ -139,50 +174,6 @@ struct App {
     show_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-fn setup_style(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = pal::BG;
-    v.window_fill = pal::PANEL;
-    v.extreme_bg_color = Color32::from_rgb(0x08, 0x0A, 0x1C);
-    v.faint_bg_color = pal::CARD;
-    v.override_text_color = Some(pal::TEXT);
-    v.hyperlink_color = pal::CYAN;
-    v.selection.bg_fill = pal::INDIGO;
-    v.selection.stroke = Stroke::new(1.0, pal::TEXT);
-    let r = CornerRadius::same(8);
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.corner_radius = r;
-    }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal::BORDER);
-    v.widgets.inactive.weak_bg_fill = pal::CARD_HOVER;
-    v.widgets.inactive.bg_fill = pal::CARD_HOVER;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x28, 0x2F, 0x6E);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal::INDIGO);
-    v.widgets.active.weak_bg_fill = pal::INDIGO;
-    ctx.set_visuals(v);
-    ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = vec2(10.0, 10.0);
-        s.spacing.button_padding = vec2(14.0, 7.0);
-        s.spacing.interact_size.y = 30.0;
-        s.text_styles
-            .insert(TextStyle::Body, FontId::proportional(15.0));
-        s.text_styles
-            .insert(TextStyle::Button, FontId::proportional(15.0));
-        s.text_styles
-            .insert(TextStyle::Heading, FontId::proportional(22.0));
-        s.text_styles
-            .insert(TextStyle::Small, FontId::proportional(12.5));
-        s.text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(14.0));
-    });
-}
-
 impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
@@ -190,12 +181,16 @@ impl App {
         minimized: bool,
         native_wayland: bool,
     ) -> Self {
-        setup_style(&cc.egui_ctx);
-        let ctx = cc.egui_ctx.clone();
+        let egui_ctx = &cc.egui_ctx;
+        window_backdrop(cc).set(egui_ctx);
+        glass::setup(egui_ctx);
+        let glass_program = liquid::install(egui_ctx, cc.gl.as_deref());
+        let preview = preview_enabled();
+        let ctx = egui_ctx.clone();
         status::on_change(move || ctx.request_repaint());
         let show_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            let (ctx, flag) = (cc.egui_ctx.clone(), show_requested.clone());
+        if !preview {
+            let (ctx, flag) = (egui_ctx.clone(), show_requested.clone());
             crate::instance::on_show(move || {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 ctx.request_repaint();
@@ -208,20 +203,29 @@ impl App {
                 [icon.width as usize, icon.height as usize],
                 &icon.rgba,
             );
-            cc.egui_ctx
-                .load_texture("logo", img, egui::TextureOptions::LINEAR)
+            egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         };
 
         let mut app = App {
             path: path.clone(),
             view: View::Setup,
             logo,
+            glass_program,
+            preview,
             form: Form {
                 mode: Mode::Server,
                 side: Side::Right,
                 server: String::new(),
-                secret: crate::crypto::generate_secret(),
-                name: config::hostname(),
+                secret: if preview {
+                    PREVIEW_SECRET.into()
+                } else {
+                    crate::crypto::generate_secret()
+                },
+                name: if preview {
+                    "pc-casa".into()
+                } else {
+                    config::hostname()
+                },
                 edge_switch: true,
                 clipboard: true,
                 file_retention_minutes: config::DEFAULT_RETENTION_MINUTES,
@@ -246,9 +250,9 @@ impl App {
             minimize_pending: minimized,
             show_requested,
         };
-        if std::env::var("PONTE_SCREENSHOT_MODE").as_deref() == Ok("client") {
-            app.form.mode = Mode::Client;
-            app.form.secret.clear();
+        if preview {
+            app.setup_preview();
+            return app;
         }
 
         if path.exists() {
@@ -262,7 +266,7 @@ impl App {
             }
         }
         let auto = app.cfg.as_ref().is_none_or(|c| c.update.auto_check);
-        if auto && std::env::var_os("PONTE_SCREENSHOT").is_none() {
+        if auto {
             crate::update::spawn_periodic();
         }
         app
@@ -311,6 +315,9 @@ impl App {
     fn set_autostart(&mut self, on: bool) {
         let Some(cfg) = self.cfg.as_mut() else { return };
         cfg.autostart = on;
+        if self.preview {
+            return;
+        }
         if let Err(e) = config::save(&self.path, cfg) {
             self.error = Some(format!("{e:#}"));
         }
@@ -330,7 +337,11 @@ impl App {
         cfg.mode = f.mode;
         cfg.secret = f.secret.trim().to_string();
         let name = f.name.trim();
-        cfg.name = (!name.is_empty() && name != config::hostname()).then(|| name.to_string());
+        cfg.name = if self.preview {
+            Some(if name.is_empty() { "pc-casa" } else { name }.to_owned())
+        } else {
+            (!name.is_empty() && name != config::hostname()).then(|| name.to_string())
+        };
         cfg.server.client_side = f.side;
         cfg.server.edge_switch = f.edge_switch;
         cfg.client.server = f.server.trim().to_string();
@@ -345,6 +356,23 @@ impl App {
     }
 
     fn save_and_start(&mut self) {
+        if self.preview {
+            if interactive_preview() {
+                match self.build_config() {
+                    Ok(cfg) => {
+                        let phase = if cfg.mode == Mode::Server {
+                            Phase::Listening
+                        } else {
+                            Phase::Connected
+                        };
+                        self.show_preview_status(cfg, phase);
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(format!("{error:#}")),
+                }
+            }
+            return;
+        }
         match self
             .build_config()
             .and_then(|c| config::save(&self.path, &c).map(|_| c))
@@ -370,6 +398,9 @@ impl App {
     }
 
     fn local_ips(&mut self, ui: &egui::Ui) -> Vec<String> {
+        if self.preview {
+            return vec!["192.168.1.20".into()];
+        }
         let now = ui.input(|i| i.time);
         if now - self.ips.1 > 5.0 {
             self.ips = (discovery::local_ips(), now);
@@ -378,6 +409,15 @@ impl App {
     }
 
     fn start_pairing(&mut self, ctx: &egui::Context) {
+        if self.preview {
+            if interactive_preview() {
+                self.form.secret = PREVIEW_SECRET.into();
+                self.form.code.clear();
+                self.paired_server = Some("pc-ufficio".into());
+                self.save_and_start();
+            }
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let (server, code, name) = (
             self.form.server.trim().to_string(),
@@ -401,6 +441,7 @@ impl App {
     fn copy(&mut self, ui: &egui::Ui, text: &str) {
         ui.ctx().copy_text(text.to_string());
         self.copied_at = Some(ui.input(|i| i.time));
+        ui.ctx().request_repaint_after(Duration::from_millis(1500));
     }
 
     fn just_copied(&self, ui: &egui::Ui) -> bool {
@@ -411,46 +452,104 @@ impl App {
 
 impl App {
     /// Solo per sviluppo: con PONTE_SCREENSHOT=file salva la finestra
-    /// (RGBA grezzo con intestazione larghezza/altezza) ed esce.
+    /// (RGBA premoltiplicato con intestazione larghezza/altezza) ed esce.
     fn debug_screenshot(&mut self, ctx: &egui::Context) {
-        let Ok(path) = std::env::var("PONTE_SCREENSHOT") else {
+        if interactive_preview() {
+            return;
+        }
+        let Some(path) = std::env::var_os("PONTE_SCREENSHOT") else {
             return;
         };
         self.frames += 1;
-        // Stati finti per controllare la grafica senza un secondo PC.
-        if std::env::var("PONTE_SCREENSHOT_PHASE").as_deref() == Ok("listening") {
-            status::set(Phase::Listening, "", "");
+        if self.frames < 20 {
+            ctx.request_repaint();
+        } else if self.frames == 20 {
+            let context = ctx.clone();
+            ctx.request_screenshot(move |img| {
+                let mut out = Vec::with_capacity(8 + img.pixels.len() * 4);
+                out.extend_from_slice(&(img.size[0] as u32).to_le_bytes());
+                out.extend_from_slice(&(img.size[1] as u32).to_le_bytes());
+                for px in &img.pixels {
+                    out.extend_from_slice(&px.to_array());
+                }
+                if let Err(error) = std::fs::write(&path, out) {
+                    log::error!("impossibile salvare la cattura: {error}");
+                }
+                context.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            });
         }
-        if std::env::var_os("PONTE_SCREENSHOT_FOUND").is_some() && self.frames == 1 {
-            self.found = Some(vec![
-                Found {
-                    name: "fisso-ufficio".into(),
-                    addr: "192.168.1.10:24800".into(),
+    }
+
+    fn setup_preview(&mut self) {
+        let mode = if std::env::var("PONTE_SCREENSHOT_MODE").as_deref() == Ok("client") {
+            Mode::Client
+        } else {
+            Mode::Server
+        };
+        let phase = match std::env::var("PONTE_SCREENSHOT_PHASE").as_deref() {
+            Ok("listening") => Some(Phase::Listening),
+            Ok("connected") => Some(Phase::Connected),
+            Ok("controlling") => Some(Phase::Controlling),
+            Ok("error") => Some(Phase::Error),
+            _ => None,
+        };
+        if let Some(phase) = phase {
+            let cfg = Config {
+                mode,
+                secret: self.form.secret.clone(),
+                name: Some(self.form.name.clone()),
+                autostart: true,
+                server: Default::default(),
+                client: config::ClientConfig {
+                    server: "192.168.1.10:24800".into(),
+                    ..Default::default()
                 },
-                Found {
-                    name: "workstation".into(),
-                    addr: "192.168.1.23:24800".into(),
-                },
-            ]);
+                clipboard: Default::default(),
+                files: Default::default(),
+                update: Default::default(),
+            };
+            self.show_preview_status(cfg, phase);
+        } else {
+            self.form.mode = mode;
+            if mode == Mode::Client {
+                self.form.secret.clear();
+            }
+        }
+        if std::env::var_os("PONTE_SCREENSHOT_FOUND").is_some() {
+            self.found = Some(preview_servers());
             self.form.server = "192.168.1.10:24800".into();
             self.form.code = "482913".into();
         }
-        ctx.request_repaint();
-        if self.frames == 20 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                egui::ScreenshotCallback::new(move |img| {
-                    let mut out = Vec::with_capacity(8 + img.pixels.len() * 4);
-                    out.extend_from_slice(&(img.size[0] as u32).to_le_bytes());
-                    out.extend_from_slice(&(img.size[1] as u32).to_le_bytes());
-                    for px in &img.pixels {
-                        out.extend_from_slice(&px.to_array());
-                    }
-                    let _ = std::fs::write(&path, out);
-                    std::process::exit(0);
-                }),
-            ));
-        }
     }
+
+    fn show_preview_status(&mut self, cfg: Config, phase: Phase) {
+        let detail = if phase == Phase::Error {
+            "Impossibile raggiungere pc-ufficio."
+        } else {
+            ""
+        };
+        status::set(phase, "pc-ufficio", detail);
+        if matches!(phase, Phase::Connected | Phase::Controlling) {
+            status::update(|s| s.rtt_us = Some(820));
+        }
+        self.fill_form(&cfg);
+        self.view = View::Status;
+        self.started = true;
+        self.cfg = Some(cfg);
+    }
+}
+
+fn preview_servers() -> Vec<Found> {
+    vec![
+        Found {
+            name: "fisso-ufficio".into(),
+            addr: "192.168.1.10:24800".into(),
+        },
+        Found {
+            name: "workstation".into(),
+            addr: "192.168.1.23:24800".into(),
+        },
+    ]
 }
 
 fn restart() {
@@ -461,7 +560,7 @@ fn restart() {
 
 /// Allinea l'avvio automatico del sistema alla configurazione.
 fn sync_autostart(enabled: bool) {
-    if std::env::var_os("PONTE_SCREENSHOT").is_some() {
+    if preview_enabled() {
         return;
     }
     std::thread::spawn(move || {
@@ -472,6 +571,16 @@ fn sync_autostart(enabled: bool) {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(program), Some(gl)) = (self.glass_program.take(), gl) {
+            program.destroy(gl);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if let Some(rx) = &self.scanning {
             if let Ok(found) = rx.try_recv() {
@@ -497,7 +606,9 @@ impl eframe::App for App {
                 }
             }
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        if !self.preview && ui.input(|i| i.viewport().minimized != Some(true)) {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
         self.debug_screenshot(ui.ctx());
         if self.minimize_pending {
             self.frames_minimize(ui.ctx());
@@ -511,34 +622,54 @@ impl eframe::App for App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
+        self.paint(ui);
+    }
+}
+
+impl App {
+    fn paint(&mut self, ui: &mut egui::Ui) {
+        // L'estensione si può accendere e spegnere mentre Ponte è aperto.
+        #[cfg(target_os = "linux")]
+        if gnome_blur() {
+            liquid::Backdrop::Blurred.set(ui.ctx());
+        } else {
+            liquid::Backdrop::Plain.set(ui.ctx());
+        }
+        let viewport = ui.ctx().viewport_rect();
+        let maximized = ui.input(|i| i.viewport().maximized == Some(true));
+        glass::window(ui, viewport, maximized);
+        if !maximized {
+            resize_edges(ui, viewport);
+        }
         egui::Panel::top("header")
-            .frame(
-                Frame::new()
-                    .fill(pal::PANEL)
-                    .inner_margin(Margin::symmetric(20, 14)),
-            )
-            .show(ui, |ui| self.header(ui));
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin::symmetric(20, 10)))
+            .show(ui, |ui| self.header(ui, viewport, maximized));
 
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(pal::BG)
-                    .inner_margin(Margin::symmetric(20, 16)),
-            )
+            .frame(Frame::new().inner_margin(Margin {
+                bottom: 6,
+                ..Margin::symmetric(20, 14)
+            }))
             .show(ui, |ui| {
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-                if let Some(off) = std::env::var("PONTE_SCREENSHOT_SCROLL")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                {
-                    area = area.vertical_scroll_offset(off);
+                if self.preview && !interactive_preview() {
+                    if let Some(off) = std::env::var("PONTE_SCREENSHOT_SCROLL")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                    {
+                        area = area.vertical_scroll_offset(off);
+                    }
                 }
                 area.show(ui, |ui| {
-                    update_banner(ui);
+                    if !self.preview {
+                        update_banner(ui);
+                    }
                     match self.view {
                         View::Setup => self.setup_view(ui),
                         View::Status => self.status_view(ui),
                     }
+                    ui.add_space(14.0);
                 });
             });
     }
@@ -546,69 +677,106 @@ impl eframe::App for App {
 
 // ------------------------------------------------------------- componenti
 
-fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    Frame::new()
-        .fill(pal::CARD)
-        .stroke(Stroke::new(1.0, pal::BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
+fn resize_edges(ui: &egui::Ui, rect: Rect) {
+    use egui::{
+        viewport::ResizeDirection as Direction, CursorIcon, PointerButton, ViewportCommand,
+    };
+
+    let l = rect.left();
+    let r = rect.right();
+    let t = rect.top();
+    let b = rect.bottom();
+    let edge = 6.0;
+    let corner = 14.0;
+    for (direction, cursor, min, max) in [
+        (
+            Direction::North,
+            CursorIcon::ResizeNorth,
+            pos2(l + corner, t),
+            pos2(r - corner, t + edge),
+        ),
+        (
+            Direction::South,
+            CursorIcon::ResizeSouth,
+            pos2(l + corner, b - edge),
+            pos2(r - corner, b),
+        ),
+        (
+            Direction::West,
+            CursorIcon::ResizeWest,
+            pos2(l, t + corner),
+            pos2(l + edge, b - corner),
+        ),
+        (
+            Direction::East,
+            CursorIcon::ResizeEast,
+            pos2(r - edge, t + corner),
+            pos2(r, b - corner),
+        ),
+        (
+            Direction::NorthWest,
+            CursorIcon::ResizeNorthWest,
+            pos2(l, t),
+            pos2(l + corner, t + corner),
+        ),
+        (
+            Direction::NorthEast,
+            CursorIcon::ResizeNorthEast,
+            pos2(r - corner, t),
+            pos2(r, t + corner),
+        ),
+        (
+            Direction::SouthWest,
+            CursorIcon::ResizeSouthWest,
+            pos2(l, b - corner),
+            pos2(l + corner, b),
+        ),
+        (
+            Direction::SouthEast,
+            CursorIcon::ResizeSouthEast,
+            pos2(r - corner, b - corner),
+            pos2(r, b),
+        ),
+    ] {
+        let response = ui
+            .interact(
+                Rect::from_min_max(min, max),
+                ui.make_persistent_id(("ridimensiona", direction as u8)),
+                Sense::drag() - Sense::FOCUSABLE,
+            )
+            .on_hover_and_drag_cursor(cursor);
+        if response.drag_started_by(PointerButton::Primary) {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
 }
 
 fn section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(text).size(16.0).strong());
+    glass::label(ui, RichText::new(text).size(16.0).color(pal::TEXT).strong());
 }
 
 fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).color(pal::MUTED).size(13.0));
-}
-
-fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), sense);
-    let p = ui.painter();
-    let fill = match (enabled, resp.hovered()) {
-        (false, _) => pal::CARD_HOVER,
-        (true, true) => Color32::from_rgb(0x75, 0x78, 0xF6),
-        (true, false) => pal::INDIGO,
-    };
-    p.rect_filled(rect, CornerRadius::same(10), fill);
-    let color = if enabled { Color32::WHITE } else { pal::MUTED };
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(16.0),
-        color,
-    );
-    if enabled {
-        resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
-    enabled && resp.clicked()
+    glass::label(ui, RichText::new(text.into()).color(pal::MUTED).size(13.0));
 }
 
 /// Pillola colorata con pallino e testo.
 fn badge(ui: &mut egui::Ui, color: Color32, text: &str) {
     let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, pal::TEXT);
     let size = vec2(galley.size().x + 38.0, 28.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(14), color.gamma_multiply(0.15));
+    glass::pill(p, rect);
     p.circle_filled(pos2(rect.left() + 15.0, rect.center().y), 4.5, color);
-    p.galley(
+    glass::galley(
+        p,
         pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        color,
+        pal::TEXT,
     );
 }
 
@@ -654,25 +822,110 @@ fn paint_cursor(p: &egui::Painter, tip: egui::Pos2, s: f32, color: Color32) {
     ));
 }
 
+/// Due schermi disposti come nella configurazione, con il collegamento al centro.
+fn status_bridge_size(side: Side) -> egui::Vec2 {
+    match side {
+        Side::Left | Side::Right => vec2(200.0, 90.0),
+        Side::Top | Side::Bottom => vec2(116.0, 152.0),
+    }
+}
+
+fn status_bridge(ui: &egui::Ui, rect: Rect, side: Side, phase: Phase, color: Color32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let direction = match side {
+        Side::Left => vec2(-1.0, 0.0),
+        Side::Right => vec2(1.0, 0.0),
+        Side::Top => vec2(0.0, -1.0),
+        Side::Bottom => vec2(0.0, 1.0),
+    };
+    let horizontal = direction.x != 0.0;
+    let (center, distance, attachment, lift) = if horizontal {
+        (
+            rect.center() + vec2(0.0, 10.0),
+            62.0,
+            vec2(0.0, -21.0),
+            vec2(0.0, -24.0),
+        )
+    } else {
+        (
+            rect.center() + vec2(8.0, 0.0),
+            47.0,
+            vec2(-32.0, -5.0),
+            vec2(-24.0, 0.0),
+        )
+    };
+    let server = center - direction * distance;
+    let client = center + direction * distance;
+    let a = server + attachment;
+    let b = client + attachment;
+    let arc = |t: f32| a.lerp(b, t) + lift * (4.0 * t * (1.0 - t));
+    let p = ui.painter_at(rect);
+    let waiting = matches!(
+        phase,
+        Phase::Starting | Phase::Listening | Phase::Connecting
+    );
+    let moving = phase == Phase::Controlling;
+    let visible = ui.input(|i| i.viewport().minimized != Some(true));
+    let time = if visible && (waiting || moving) {
+        ui.ctx().request_repaint_after(Duration::from_millis(32));
+        ui.input(|i| i.time) as f32
+    } else {
+        0.0
+    };
+
+    let bridge = |from: f32, to: f32, light: Color32| {
+        let segments = ((to - from) * 32.0).ceil() as usize;
+        let points: Vec<_> = (0..=segments)
+            .map(|i| arc(egui::lerp(from..=to, i as f32 / segments as f32)))
+            .collect();
+        for (width, color) in [
+            (10.0, light.gamma_multiply(0.10)),
+            (5.0, light.gamma_multiply(0.30)),
+            (2.0, light),
+        ] {
+            p.add(egui::Shape::line(points.clone(), Stroke::new(width, color)));
+        }
+    };
+    if waiting || phase == Phase::Error {
+        let opacity = if waiting {
+            0.68 + 0.30 * (time * 3.0).sin()
+        } else {
+            0.45
+        };
+        for step in 0..5 {
+            let from = step as f32 / 5.0;
+            bridge(from, from + 0.12, color.gamma_multiply(opacity));
+        }
+    } else {
+        bridge(0.0, 1.0, color);
+    }
+    if moving {
+        let pulse = arc((time / 1.15).fract());
+        for (radius, light) in [
+            (9.0, color.gamma_multiply(0.15)),
+            (5.0, color.gamma_multiply(0.44)),
+            (2.5, pal::TEXT),
+        ] {
+            p.circle_filled(pulse, radius, light);
+        }
+    }
+    for (position, accent) in [(server, pal::MUTED), (client, color)] {
+        paint_monitor(&p, position, 64.0, accent, pal::WELL);
+        p.circle_filled(position + vec2(21.0, 7.0), 2.0, accent);
+    }
+}
+
 /// Scheda selezionabile per il ruolo. Restituisce true se cliccata.
 fn role_card(ui: &mut egui::Ui, selected: bool, title: &str, body: &str, server: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 116.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 126.0), Sense::click());
     let p = ui.painter_at(rect);
-    let accent = if server { pal::VIOLET } else { pal::CYAN };
-    let fill = if selected {
-        accent.gamma_multiply(0.16)
-    } else if resp.hovered() {
-        pal::CARD_HOVER
-    } else {
-        pal::CARD
-    };
-    p.rect_filled(rect, CornerRadius::same(14), fill);
-    let stroke = if selected {
-        Stroke::new(2.0, accent)
-    } else {
-        Stroke::new(1.0, pal::BORDER)
-    };
-    p.rect_stroke(rect, CornerRadius::same(14), stroke, StrokeKind::Inside);
+    let accent = pal::MUTED;
+    glass::choice(ui, &resp, selected);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, title)
+    });
 
     let icon_c = pos2(rect.left() + 36.0, rect.top() + 34.0);
     paint_monitor(&p, icon_c, 38.0, accent, pal::BG);
@@ -681,17 +934,15 @@ fn role_card(ui: &mut egui::Ui, selected: bool, title: &str, body: &str, server:
         let kb = Rect::from_center_size(icon_c + vec2(0.0, 22.0), vec2(30.0, 5.0));
         p.rect_filled(kb, CornerRadius::same(2), accent.gamma_multiply(0.7));
     } else {
-        paint_cursor(&p, icon_c + vec2(2.0, -8.0), 15.0, Color32::WHITE);
+        paint_cursor(&p, icon_c + vec2(2.0, -8.0), 15.0, pal::TEXT);
     }
     if selected {
-        let c = pos2(rect.right() - 22.0, rect.top() + 22.0);
-        p.circle_filled(c, 10.0, accent);
-        let tick = Stroke::new(2.2, pal::BG);
-        p.line_segment([c + vec2(-4.5, 0.0), c + vec2(-1.2, 3.4)], tick);
-        p.line_segment([c + vec2(-1.2, 3.4), c + vec2(4.8, -3.6)], tick);
+        let c = pos2(rect.right() - 15.0, rect.top() + 17.0);
+        glass::checkmark(&p, c);
     }
-    p.text(
-        pos2(rect.left() + 66.0, rect.top() + 26.0),
+    glass::text(
+        &p,
+        pos2(icon_c.x + 19.0 + 14.0, rect.top() + 26.0),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(19.0),
@@ -703,7 +954,8 @@ fn role_card(ui: &mut egui::Ui, selected: bool, title: &str, body: &str, server:
         pal::MUTED,
         rect.width() - 32.0,
     );
-    p.galley(
+    glass::galley(
+        &p,
         pos2(rect.left() + 18.0, rect.top() + 64.0),
         galley,
         pal::MUTED,
@@ -717,15 +969,16 @@ fn side_picker(ui: &mut egui::Ui, side: &mut Side) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 230.0), Sense::hover());
     let p = ui.painter_at(rect);
     let c = rect.center();
+    let spread = ((rect.width() - 108.0) * 0.5).clamp(124.0, 165.0);
     let me = Rect::from_center_size(c, vec2(130.0, 82.0));
     let slots = [
         (
             Side::Left,
-            Rect::from_center_size(c - vec2(165.0, 0.0), vec2(108.0, 70.0)),
+            Rect::from_center_size(c - vec2(spread, 0.0), vec2(108.0, 70.0)),
         ),
         (
             Side::Right,
-            Rect::from_center_size(c + vec2(165.0, 0.0), vec2(108.0, 70.0)),
+            Rect::from_center_size(c + vec2(spread, 0.0), vec2(108.0, 70.0)),
         ),
         (
             Side::Top,
@@ -750,51 +1003,34 @@ fn side_picker(ui: &mut egui::Ui, side: &mut Side) {
                 Side::Top => (pos2(c.x, me.top()), pos2(c.x, r.bottom())),
                 Side::Bottom => (pos2(c.x, me.bottom()), pos2(c.x, r.top())),
             };
-            p.line_segment([a, b], Stroke::new(4.0, pal::INDIGO));
-            p.rect_filled(r, CornerRadius::same(10), pal::CYAN.gamma_multiply(0.22));
-            p.rect_stroke(
-                r,
-                CornerRadius::same(10),
-                Stroke::new(2.0, pal::CYAN),
-                StrokeKind::Inside,
-            );
-            p.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                "Altro PC",
-                FontId::proportional(14.0),
-                pal::TEXT,
-            );
-        } else {
-            let col = if resp.hovered() {
-                pal::MUTED
-            } else {
-                pal::BORDER
-            };
-            p.rect_stroke(
-                r,
-                CornerRadius::same(10),
-                Stroke::new(1.5, col),
-                StrokeKind::Inside,
-            );
-            p.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                "qui?",
-                FontId::proportional(13.0),
-                col,
-            );
+            p.line_segment([a, b], Stroke::new(4.0, pal::MUTED));
         }
+        let label = if selected { "Altro PC" } else { "qui?" };
+        glass::choice(ui, &resp, selected);
+        if selected {
+            glass::checkmark(&p, r.right_top() + vec2(-12.0, 12.0));
+        }
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::RadioButton,
+                ui.is_enabled(),
+                selected,
+                side_name(s),
+            )
+        });
+        glass::text(
+            &p,
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.0),
+            if selected { pal::TEXT } else { pal::MUTED },
+        );
         resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
-    p.rect_filled(me, CornerRadius::same(12), pal::VIOLET.gamma_multiply(0.25));
-    p.rect_stroke(
-        me,
-        CornerRadius::same(12),
-        Stroke::new(2.0, pal::VIOLET),
-        StrokeKind::Inside,
-    );
-    p.text(
+    p.add(glass::inset(&p, me, false, 0.0));
+    glass::text(
+        &p,
         me.center(),
         Align2::CENTER_CENTER,
         "Questo PC",
@@ -806,38 +1042,74 @@ fn side_picker(ui: &mut egui::Ui, side: &mut Side) {
 // ---------------------------------------------------------------- viste
 
 impl App {
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.image(egui::load::SizedTexture::new(
-                self.logo.id(),
-                vec2(46.0, 46.0),
-            ));
-            ui.vertical(|ui| {
-                ui.add_space(2.0);
-                ui.label(RichText::new("Ponte").size(23.0).strong());
-                ui.label(
-                    RichText::new("Mouse, tastiera e appunti condivisi")
-                        .color(pal::MUTED)
-                        .size(13.0),
-                );
-            });
-            if self.view == View::Status {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (color, text) = phase_badge(status::get().phase);
-                    badge(ui, color, text);
-                });
+    fn header(&mut self, ui: &mut egui::Ui, viewport: Rect, maximized: bool) {
+        use egui::{PointerButton, ViewportCommand};
+
+        let row = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if glass::window_button(ui, "Chiudi", true).clicked() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
+            if glass::window_button(ui, "Riduci a icona", false).clicked() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+            let right = ui.available_rect_before_wrap().right();
+            let (color, text) = if self.started {
+                phase_badge(status::get().phase)
+            } else {
+                (pal::MUTED, "configurazione")
+            };
+            badge(ui, color, text);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.image(egui::load::SizedTexture::new(
+                    self.logo.id(),
+                    vec2(46.0, 46.0),
+                ));
+                ui.vertical(|ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    ui.add_space(2.0);
+                    glass::label(
+                        ui,
+                        RichText::new("Ponte").size(23.0).color(pal::TEXT).strong(),
+                    );
+                    glass::label(
+                        ui,
+                        RichText::new("Mouse, tastiera e appunti condivisi")
+                            .color(pal::MUTED)
+                            .size(13.0),
+                    );
+                });
+            });
+            right
         });
+
+        // La fascia dei pulsanti e quella di ridimensionamento hanno hitbox distinte.
+        let drag_rect = Rect::from_min_max(
+            viewport.min + vec2(14.0, 6.0),
+            pos2(row.inner, row.response.rect.bottom() + 10.0),
+        );
+        let drag = ui.interact(
+            drag_rect,
+            ui.make_persistent_id("trascina finestra"),
+            Sense::click_and_drag() - Sense::FOCUSABLE,
+        );
+        if drag.double_clicked_by(PointerButton::Primary) {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if drag.drag_started_by(PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
     }
 
     fn setup_view(&mut self, ui: &mut egui::Ui) {
-        ui.label(
+        glass::label(
+            ui,
             RichText::new(if self.started {
                 "Impostazioni"
             } else {
                 "Benvenuto! Configuriamo Ponte"
             })
             .size(20.0)
+            .color(pal::TEXT)
             .strong(),
         );
         hint(ui, "Serve un'installazione di Ponte su ognuno dei due PC.");
@@ -869,6 +1141,7 @@ impl App {
             if m != self.form.mode && self.cfg.is_none() {
                 // Il server genera il codice, il client lo riceve: niente precompilato.
                 self.form.secret = match m {
+                    Mode::Server if self.preview => PREVIEW_SECRET.into(),
                     Mode::Server => crate::crypto::generate_secret(),
                     Mode::Client => String::new(),
                 };
@@ -882,10 +1155,13 @@ impl App {
         }
 
         section(ui, "Opzioni");
-        card(ui, |ui| {
+        glass::panel(ui, None, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Nome di questo PC");
-                ui.add(TextEdit::singleline(&mut self.form.name).desired_width(f32::INFINITY));
+                glass::label(ui, "Nome di questo PC");
+                glass::field(
+                    ui,
+                    TextEdit::singleline(&mut self.form.name).desired_width(f32::INFINITY),
+                );
             });
             let ips = self.local_ips(ui);
             hint(
@@ -899,12 +1175,13 @@ impl App {
                     }
                 ),
             );
-            ui.checkbox(
+            glass::toggle(
+                ui,
                 &mut self.form.clipboard,
                 "Condividi gli appunti (copia e incolla tra i PC)",
             );
             ui.horizontal_wrapped(|ui| {
-                ui.label("Elimina i file ricevuti dopo");
+                glass::label(ui, "Elimina i file ricevuti dopo");
                 ui.add(
                     egui::DragValue::new(&mut self.form.file_retention_minutes)
                         .range(1..=u32::MAX)
@@ -912,7 +1189,8 @@ impl App {
                 );
             });
             if self.form.mode == Mode::Client {
-                ui.checkbox(
+                glass::toggle(
+                    ui,
                     &mut self.form.follow_server,
                     "Aggiorna automaticamente quando si aggiorna il server",
                 );
@@ -921,15 +1199,9 @@ impl App {
 
         if let Some(err) = &self.error {
             ui.add_space(4.0);
-            Frame::new()
-                .fill(pal::RED.gamma_multiply(0.12))
-                .stroke(Stroke::new(1.0, pal::RED.gamma_multiply(0.6)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(err).color(pal::RED));
-                });
+            glass::panel(ui, Some(pal::RED), |ui| {
+                glass::label(ui, RichText::new(err).color(pal::RED));
+            });
         }
 
         ui.add_space(8.0);
@@ -951,18 +1223,14 @@ impl App {
         } else {
             "Salva e avvia"
         };
-        if primary_button(ui, label, valid) {
+        if glass::action(ui, label, valid, true, false).clicked() {
             if client && code_ok {
                 self.start_pairing(ui.ctx());
             } else {
                 self.save_and_start();
             }
         }
-        if self.started
-            && ui
-                .add_sized([ui.available_width(), 36.0], egui::Button::new("Annulla"))
-                .clicked()
-        {
+        if self.started && glass::button(ui, "Annulla").clicked() {
             if let Some(c) = self.cfg.clone() {
                 self.fill_form(&c);
             }
@@ -974,13 +1242,14 @@ impl App {
 
     fn server_form(&mut self, ui: &mut egui::Ui) {
         section(ui, "Dove si trova l'altro PC?");
-        card(ui, |ui| {
+        glass::panel(ui, None, |ui| {
             hint(
                 ui,
                 "Clicca sulla posizione dello schermo del client rispetto a questo.",
             );
             side_picker(ui, &mut self.form.side);
-            ui.checkbox(
+            glass::toggle(
+                ui,
                 &mut self.form.edge_switch,
                 format!(
                     "Passa all'altro PC spingendo il mouse oltre il bordo {}",
@@ -997,21 +1266,17 @@ impl App {
         });
 
         section(ui, "Abbinamento");
-        card(ui, |ui| {
+        glass::panel(ui, None, |ui| {
             hint(
                 ui,
                 "Dopo «Salva e avvia» la finestra mostrerà un codice di 6 cifre: \
                  sull'altro PC basta inserire quello. Nient'altro da copiare.",
             );
-            egui::CollapsingHeader::new(
-                RichText::new("Avanzate: codice segreto completo")
-                    .color(pal::MUTED)
-                    .size(13.0),
-            )
-            .show(ui, |ui| {
+            glass::collapse(ui, "Avanzate: codice segreto completo", 13.0, |ui| {
                 ui.horizontal(|ui| {
                     let w = ui.available_width() - 170.0;
-                    ui.add(
+                    glass::field(
+                        ui,
                         TextEdit::singleline(&mut self.form.secret)
                             .font(TextStyle::Monospace)
                             .desired_width(w),
@@ -1022,10 +1287,10 @@ impl App {
                     } else {
                         "Copia"
                     };
-                    if ui.button(label).clicked() {
+                    if glass::button(ui, label).clicked() {
                         self.copy(ui, &secret);
                     }
-                    if ui.button("Nuovo").clicked() {
+                    if glass::button(ui, "Nuovo").clicked() && !self.preview {
                         self.form.secret = crate::crypto::generate_secret();
                     }
                 });
@@ -1039,26 +1304,31 @@ impl App {
 
     fn client_form(&mut self, ui: &mut egui::Ui) {
         section(ui, "A quale server collegarsi?");
-        card(ui, |ui| {
+        glass::panel(ui, None, |ui| {
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 150.0;
-                ui.add(
+                let w = ui.available_width() - 155.0;
+                glass::field(
+                    ui,
                     TextEdit::singleline(&mut self.form.server)
                         .hint_text("es. 192.168.1.10")
                         .desired_width(w),
                 );
                 if self.scanning.is_some() {
                     ui.add(egui::Spinner::new());
-                    ui.label(RichText::new("Ricerca…").color(pal::MUTED));
-                } else if ui.button("Cerca in rete").clicked() {
-                    let (tx, rx) = mpsc::channel();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(discovery::scan(Duration::from_millis(1500)));
-                        ctx.request_repaint();
-                    });
-                    self.scanning = Some(rx);
-                    self.found = None;
+                    glass::label(ui, RichText::new("Ricerca…").color(pal::MUTED));
+                } else if glass::button(ui, "Cerca in rete").clicked() {
+                    if interactive_preview() {
+                        self.found = Some(preview_servers());
+                    } else if !self.preview {
+                        let (tx, rx) = mpsc::channel();
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(discovery::scan(Duration::from_millis(1500)));
+                            ctx.request_repaint();
+                        });
+                        self.scanning = Some(rx);
+                        self.found = None;
+                    }
                 }
             });
             match &self.found {
@@ -1078,12 +1348,13 @@ impl App {
         });
 
         section(ui, "Codice di abbinamento");
-        card(ui, |ui| {
+        glass::panel(ui, None, |ui| {
             hint(
                 ui,
                 "Inserisci le 6 cifre mostrate nella finestra di Ponte sul server.",
             );
-            ui.add(
+            glass::field(
+                ui,
                 TextEdit::singleline(&mut self.form.code)
                     .font(FontId::monospace(28.0))
                     .hint_text("000 000")
@@ -1094,7 +1365,10 @@ impl App {
             if self.pairing.is_some() {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
-                    ui.label(RichText::new("Abbinamento con il server…").color(pal::MUTED));
+                    glass::label(
+                        ui,
+                        RichText::new("Abbinamento con il server…").color(pal::MUTED),
+                    );
                 });
             } else if self.cfg.is_some() && self.form.secret.len() >= 16 {
                 hint(
@@ -1102,19 +1376,20 @@ impl App {
                     "Questo PC è già abbinato: lascia vuoto per mantenere l'abbinamento attuale.",
                 );
             }
-            egui::CollapsingHeader::new(
-                RichText::new("Avanzate: incolla il codice segreto completo")
-                    .color(pal::MUTED)
-                    .size(13.0),
-            )
-            .show(ui, |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.form.secret)
-                        .font(TextStyle::Monospace)
-                        .hint_text("codice segreto del server")
-                        .desired_width(f32::INFINITY),
-                );
-            });
+            glass::collapse(
+                ui,
+                "Avanzate: incolla il codice segreto completo",
+                13.0,
+                |ui| {
+                    glass::field(
+                        ui,
+                        TextEdit::singleline(&mut self.form.secret)
+                            .font(TextStyle::Monospace)
+                            .hint_text("codice segreto del server")
+                            .desired_width(f32::INFINITY),
+                    );
+                },
+            );
         });
     }
 
@@ -1165,64 +1440,95 @@ impl App {
 
         // Scheda di stato principale
         let (color, _) = phase_badge(st.phase);
-        Frame::new()
-            .fill(color.gamma_multiply(0.10))
-            .stroke(Stroke::new(1.5, color.gamma_multiply(0.7)))
-            .corner_radius(CornerRadius::same(16))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                    let t = ui.input(|i| i.time) as f32;
-                    let waiting = matches!(
-                        st.phase,
-                        Phase::Listening | Phase::Connecting | Phase::Starting
-                    );
-                    if waiting {
-                        let k = (t * 2.5).sin() * 0.5 + 0.5;
-                        ui.painter().circle_filled(
-                            r.center(),
-                            7.0 + 6.0 * k,
-                            color.gamma_multiply(0.25 * (1.0 - k)),
-                        );
-                        ui.ctx().request_repaint();
-                    }
-                    ui.painter().circle_filled(r.center(), 7.0, color);
-                    ui.label(RichText::new(title).size(20.0).strong());
-                });
+        glass::panel(ui, Some(color), |ui| {
+            // Sul client vale il lato comunicato dal server, non la configurazione locale.
+            let side = st
+                .side
+                .filter(|_| !server)
+                .unwrap_or(cfg.server.client_side);
+            let size = status_bridge_size(side);
+            let text = |ui: &mut egui::Ui| {
+                glass::label(
+                    ui,
+                    RichText::new(title).size(22.0).color(pal::TEXT).strong(),
+                );
                 if !sub.is_empty() {
-                    ui.label(RichText::new(sub).color(pal::MUTED));
-                }
-                if st.phase == Phase::Error {
-                    if let Some(h) = error_hint(&st.detail) {
-                        ui.label(RichText::new(h).color(pal::AMBER));
-                    }
-                    if ui.button("Riprova").clicked() {
-                        restart();
-                    }
-                }
-                if st.phase == Phase::Connecting && (st.detail.contains("secret") || st.detail.contains("rifiutato")) {
-                    ui.label(
-                        RichText::new("Il server non riconosce questo PC: apri «Impostazioni» e inserisci di nuovo il codice di abbinamento.")
-                            .color(pal::AMBER),
-                    );
+                    glass::label(ui, RichText::new(sub).color(pal::MUTED));
                 }
                 if let Some(rtt) = st.rtt_us {
-                    ui.label(
+                    glass::label(
+                        ui,
                         RichText::new(format!("Latenza di rete {:.2} ms", rtt as f64 / 1000.0))
                             .color(pal::GREEN)
                             .size(13.0),
                     );
                 }
-            });
+                if st.phase == Phase::Error {
+                    if let Some(h) = error_hint(&st.detail) {
+                        glass::label(ui, RichText::new(h).color(pal::AMBER));
+                    }
+                    if glass::button(ui, "Riprova").clicked() && !self.preview {
+                        restart();
+                    }
+                }
+                if st.phase == Phase::Connecting
+                    && (st.detail.contains("secret") || st.detail.contains("rifiutato"))
+                {
+                    glass::label(ui,
+                        RichText::new("Il server non riconosce questo PC: apri «Impostazioni» e inserisci di nuovo il codice di abbinamento.")
+                            .color(pal::AMBER),
+                    );
+                }
+            };
+            if ui.ctx().viewport_rect().width() <= 480.0 {
+                let (row, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::hover());
+                status_bridge(
+                    ui,
+                    Rect::from_center_size(row.center(), size),
+                    side,
+                    st.phase,
+                    color,
+                );
+                text(ui);
+            } else {
+                let bounds = ui.available_rect_before_wrap();
+                let id = ui.make_persistent_id("status_text_height");
+                let previous_height = ui.data_mut(|data| data.get_temp::<f32>(id));
+                let inset = |height: f32| ((size.y - height) * 0.5).max(0.0).round();
+                let text_inset = inset(previous_height.unwrap_or(size.y));
+                let top = bounds.top() + text_inset;
+                let left = bounds.left() + size.x + ui.spacing().item_spacing.x;
+                let mut column = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("status_text")
+                        .max_rect(Rect::from_min_max(pos2(left, top), bounds.max))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                text(&mut column);
+                let height = column.min_rect().height();
+                ui.data_mut(|data| data.insert_temp(id, height));
+                if inset(height) != text_inset {
+                    ui.ctx().request_discard("status illustration alignment");
+                }
+
+                let row_height = size.y.max(height);
+                let art =
+                    Rect::from_min_size(bounds.min + vec2(0.0, (row_height - size.y) * 0.5), size);
+                status_bridge(ui, art, side, st.phase, color);
+                ui.advance_cursor_after_rect(Rect::from_min_size(
+                    bounds.min,
+                    vec2(bounds.width(), row_height),
+                ));
+            }
+        });
 
         self.files_card(
             ui,
             matches!(st.phase, Phase::Connected | Phase::Controlling),
         );
 
-        if server {
+        if server && !self.preview {
             let now = ui.input(|i| i.time);
             if now - self.fw_checked > 30.0 {
                 self.fw_checked = now;
@@ -1235,11 +1541,12 @@ impl App {
             let waiting = matches!(st.phase, Phase::Listening | Phase::Starting);
             if waiting {
                 section(ui, "Abbina un nuovo PC");
-                card(ui, pairing_card);
+                glass::panel(ui, None, |ui| pairing_card(ui, self.preview));
             } else {
                 ui.add_space(4.0);
-                egui::CollapsingHeader::new(RichText::new("Abbina un altro PC").color(pal::MUTED))
-                    .show(ui, |ui| card(ui, pairing_card));
+                glass::collapse(ui, "Abbina un altro PC", 15.0, |ui| {
+                    glass::panel(ui, None, |ui| pairing_card(ui, self.preview))
+                });
             }
         }
 
@@ -1249,25 +1556,32 @@ impl App {
         } else {
             ips.join(", ")
         };
-        card(ui, |ui| {
+        glass::panel(ui, None, |ui| {
+            let column_width = ui.available_width() - 136.0;
             egui::Grid::new("info")
                 .num_columns(2)
+                .min_col_width(118.0)
+                .max_col_width(column_width)
                 .spacing(vec2(18.0, 10.0))
                 .show(ui, |ui| {
-                    let k =
-                        |ui: &mut egui::Ui, t: &str| ui.label(RichText::new(t).color(pal::MUTED));
+                    let k = |ui: &mut egui::Ui, t: &str| {
+                        glass::label(ui, RichText::new(t).color(pal::MUTED))
+                    };
                     k(ui, "Ruolo");
-                    ui.label(if server {
-                        "Server (mouse e tastiera)"
-                    } else {
-                        "Client (comandato)"
-                    });
+                    glass::label(
+                        ui,
+                        if server {
+                            "Server (mouse e tastiera)"
+                        } else {
+                            "Client (comandato)"
+                        },
+                    );
                     ui.end_row();
                     k(ui, "Questo PC");
-                    ui.label(cfg.display_name());
+                    glass::label(ui, cfg.display_name());
                     ui.end_row();
                     k(ui, "Indirizzo IP");
-                    ui.label(RichText::new(ip).monospace());
+                    glass::label(ui, RichText::new(ip).monospace());
                     ui.end_row();
                     if server {
                         k(ui, "Porta");
@@ -1279,41 +1593,51 @@ impl App {
                             .unwrap_or("24800")
                             .to_string();
                         match st.listen_port {
-                            Some(p) if p.to_string() != configured => ui.label(
+                            Some(p) if p.to_string() != configured => glass::label(
+                                ui,
                                 RichText::new(format!("{p}  (la {configured} era occupata)"))
                                     .color(pal::AMBER),
                             ),
-                            Some(p) => ui.label(p.to_string()),
-                            None => ui.label(configured),
+                            Some(p) => glass::label(ui, p.to_string()),
+                            None => glass::label(ui, configured),
                         };
                         ui.end_row();
                         k(ui, "Altro PC");
-                        ui.label(format!("lato {}", side_name(cfg.server.client_side)));
+                        glass::label(ui, format!("lato {}", side_name(cfg.server.client_side)));
                         ui.end_row();
                     } else {
                         k(ui, "Server");
-                        ui.label(if st.peer.is_empty() {
-                            cfg.server_addr()
-                        } else {
-                            format!("{}  ·  {}", st.peer, cfg.server_addr())
-                        });
+                        glass::label(
+                            ui,
+                            if st.peer.is_empty() {
+                                cfg.server_addr()
+                            } else {
+                                format!("{}  ·  {}", st.peer, cfg.server_addr())
+                            },
+                        );
                         ui.end_row();
                     }
                     k(ui, "Codice segreto");
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_max_width(column_width);
                         let shown = if self.show_secret {
                             cfg.secret.clone()
                         } else {
                             format!("{}…", cfg.secret.chars().take(6).collect::<String>())
                         };
-                        ui.label(RichText::new(shown).monospace());
-                        if ui
-                            .small_button(if self.show_secret {
+                        glass::draw_label(
+                            ui,
+                            egui::Label::new(RichText::new(shown).monospace()).wrap(),
+                        );
+                        if glass::small_button(
+                            ui,
+                            if self.show_secret {
                                 "Nascondi"
                             } else {
                                 "Mostra"
-                            })
-                            .clicked()
+                            },
+                        )
+                        .clicked()
                         {
                             self.show_secret = !self.show_secret;
                         }
@@ -1322,23 +1646,24 @@ impl App {
                         } else {
                             "Copia"
                         };
-                        if ui.small_button(label).clicked() {
+                        if glass::small_button(ui, label).clicked() {
                             self.copy(ui, &cfg.secret);
                         }
                     });
                     ui.end_row();
                     k(ui, "Appunti");
-                    ui.label(if cfg.clipboard.enabled {
-                        "testo e immagini condivisi"
-                    } else {
-                        "non condivisi"
-                    });
+                    glass::label(
+                        ui,
+                        if cfg.clipboard.enabled {
+                            "testo e immagini condivisi"
+                        } else {
+                            "non condivisi"
+                        },
+                    );
                     ui.end_row();
                     k(ui, "Avvio automatico");
                     let mut on = cfg.autostart;
-                    if ui
-                        .checkbox(&mut on, "all'accesso, con la finestra ridotta")
-                        .changed()
+                    if glass::toggle(ui, &mut on, "all'accesso, con la finestra ridotta").changed()
                     {
                         self.set_autostart(on);
                     }
@@ -1347,44 +1672,44 @@ impl App {
         });
 
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new("Registro attività").color(pal::MUTED)).show(
-            ui,
-            |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(0x08, 0x0A, 0x1C))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::ScrollArea::vertical()
-                            .max_height(200.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                let logs = status::logs();
-                                if logs.is_empty() {
-                                    ui.label(RichText::new("Nessun evento.").color(pal::MUTED));
-                                }
-                                for (lvl, line) in logs {
-                                    let c = match lvl {
-                                        log::Level::Error => pal::RED,
-                                        log::Level::Warn => pal::AMBER,
-                                        _ => pal::MUTED,
-                                    };
-                                    ui.label(RichText::new(line).monospace().size(12.5).color(c));
-                                }
-                            });
-                    });
-            },
-        );
+        glass::collapse(ui, "Registro attività", 15.0, |ui| {
+            Frame::new()
+                .fill(pal::WELL)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let logs = status::logs();
+                            if logs.is_empty() {
+                                glass::label(ui, RichText::new("Nessun evento.").color(pal::MUTED));
+                            }
+                            for (lvl, line) in logs {
+                                let c = match lvl {
+                                    log::Level::Error => pal::RED,
+                                    log::Level::Warn => pal::AMBER,
+                                    _ => pal::MUTED,
+                                };
+                                glass::label(
+                                    ui,
+                                    RichText::new(line).monospace().size(12.5).color(c),
+                                );
+                            }
+                        });
+                });
+        });
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("Impostazioni").clicked() {
+            if glass::button(ui, "Impostazioni").clicked() {
                 self.view = View::Setup;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Esci").clicked() {
-                    std::process::exit(0);
+                if glass::button(ui, "Esci").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
         });
@@ -1395,7 +1720,7 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             hint(ui, format!("Ponte {}", crate::update::CURRENT));
-            if ui.small_button("Controlla aggiornamenti").clicked() {
+            if glass::small_button(ui, "Controlla aggiornamenti").clicked() && !self.preview {
                 crate::update::check(true);
             }
         });
@@ -1416,10 +1741,14 @@ impl App {
             }
         }
 
-        let connected = crate::files::connected();
+        let connected = if self.preview {
+            peer_connected
+        } else {
+            crate::files::connected()
+        };
         let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
         let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-        if !dropped.is_empty() && self.file_send.is_none() {
+        if !dropped.is_empty() && self.file_send.is_none() && !self.preview {
             let paths = dropped
                 .iter()
                 .map(|file| file.path().to_path_buf())
@@ -1428,82 +1757,72 @@ impl App {
         }
 
         section(ui, "Trasferisci file");
-        Frame::new()
-            .fill(if hovering && connected {
-                pal::CARD_HOVER
-            } else {
-                pal::CARD
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if hovering && connected {
-                    pal::CYAN
-                } else {
-                    pal::BORDER
-                },
-            ))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if self.file_send.is_some() {
-                    ui.label("Invio in corso…");
-                } else if connected {
-                    ui.label(if self.native_wayland {
+        glass::panel(ui, (hovering && connected).then_some(pal::CYAN), |ui| {
+            if self.file_send.is_some() {
+                glass::label(ui, "Invio in corso…");
+            } else if connected {
+                glass::label(
+                    ui,
+                    if self.native_wayland {
                         "Copia i file dal gestore file e premi «Invia file copiati»."
                     } else {
                         "Trascina qui i file da inviare all'altro PC."
-                    });
-                    hint(
-                        ui,
-                        format!(
-                            "Fino a {} file, {} MiB in totale.",
-                            crate::files::MAX_FILES,
-                            crate::files::MAX_MIB
-                        ),
-                    );
-                } else if peer_connected {
-                    hint(ui, "Aggiorna Ponte sull'altro PC per inviare file.");
-                } else {
-                    hint(ui, "Collega l'altro PC per inviare file.");
+                    },
+                );
+                hint(
+                    ui,
+                    format!(
+                        "Fino a {} file, {} MiB in totale.",
+                        crate::files::MAX_FILES,
+                        crate::files::MAX_MIB
+                    ),
+                );
+            } else if peer_connected {
+                hint(ui, "Aggiorna Ponte sull'altro PC per inviare file.");
+            } else {
+                hint(ui, "Collega l'altro PC per inviare file.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if glass::action(
+                    ui,
+                    "Invia file copiati",
+                    connected && self.file_send.is_none(),
+                    false,
+                    false,
+                )
+                .clicked()
+                    && !self.preview
+                {
+                    self.start_file_send(crate::files::send_copied());
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            connected && self.file_send.is_none(),
-                            egui::Button::new("Invia file copiati"),
-                        )
-                        .clicked()
-                    {
-                        self.start_file_send(crate::files::send_copied());
+                if glass::button(ui, "Apri file ricevuti").clicked() && !self.preview {
+                    if let Err(e) = crate::files::open_received() {
+                        self.file_result = Some(Err(e));
                     }
-                    if ui.button("Apri file ricevuti").clicked() {
-                        if let Err(e) = crate::files::open_received() {
-                            self.file_result = Some(Err(e));
-                        }
-                    }
-                });
-                if let Some(result) = &self.file_result {
-                    match result {
-                        Ok(message) => {
-                            ui.label(RichText::new(message).color(pal::GREEN));
-                        }
-                        Err(error) => {
-                            ui.label(RichText::new(format!("{error:#}")).color(pal::AMBER));
-                        }
-                    }
-                }
-                if let Some(received) = crate::files::last_received() {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} file ricevuti. Sposta quelli da conservare entro {} min.",
-                            received.count,
-                            received.minutes_left()
-                        ))
-                        .color(pal::AMBER),
-                    );
                 }
             });
+            if let Some(result) = &self.file_result {
+                match result {
+                    Ok(message) => {
+                        glass::label(ui, RichText::new(message).color(pal::GREEN));
+                    }
+                    Err(error) => {
+                        glass::label(ui, RichText::new(format!("{error:#}")).color(pal::AMBER));
+                    }
+                }
+            }
+            if let Some(received) = (!self.preview).then(crate::files::last_received).flatten() {
+                glass::label(
+                    ui,
+                    RichText::new(format!(
+                        "{} file ricevuti. Sposta quelli da conservare entro {} min.",
+                        received.count,
+                        received.minutes_left()
+                    ))
+                    .color(pal::AMBER),
+                );
+            }
+        });
     }
 
     fn start_file_send(
@@ -1530,38 +1849,40 @@ fn firewall_card(ui: &mut egui::Ui) {
     } else {
         pal::AMBER
     };
-    Frame::new()
-        .fill(color.gamma_multiply(0.10))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Il firewall potrebbe bloccare l'altro PC").size(16.0).strong());
-            let what = if cfg!(windows) { "il firewall di Windows" } else { "ufw" };
-            hint(
+    glass::panel(ui, Some(color), |ui| {
+        glass::label(
+            ui,
+            RichText::new("Il firewall potrebbe bloccare l'altro PC")
+                .color(pal::TEXT)
+                .size(16.0)
+                .strong(),
+        );
+        let what = if cfg!(windows) {
+            "il firewall di Windows"
+        } else {
+            "ufw"
+        };
+        hint(
                 ui,
                 format!(
                     "Per ricevere il collegamento serve consentire Ponte su {what}, solo dalla rete locale. \
                      Si fa una volta sola e chiede i permessi di amministratore."
                 ),
             );
-            if let Status::Failed(msg) = &st {
-                ui.label(RichText::new(msg).color(pal::RED));
+        if let Status::Failed(msg) = &st {
+            glass::label(ui, RichText::new(msg).color(pal::RED));
+        }
+        if st == Status::Applying {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                glass::label(ui, "Conferma la richiesta di autorizzazione…");
+            });
+        } else {
+            if glass::action(ui, "Consenti in rete locale", true, true, false).clicked() {
+                crate::firewall::allow_lan();
             }
-            if st == Status::Applying {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.label("Conferma la richiesta di autorizzazione…");
-                });
-            } else {
-                let btn = egui::Button::new(RichText::new("Consenti in rete locale").strong().color(Color32::WHITE))
-                    .fill(pal::INDIGO);
-                if ui.add(btn).clicked() {
-                    crate::firewall::allow_lan();
-                }
-            }
-        });
+        }
+    });
     ui.add_space(8.0);
 }
 
@@ -1578,94 +1899,118 @@ fn update_banner(ui: &mut egui::Ui) {
     if !show {
         return;
     }
-    Frame::new()
-        .fill(color.gamma_multiply(0.10))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            match state {
-                State::Available(rel) => {
-                    ui.label(RichText::new(format!("Nuova versione {} disponibile", rel.version)).size(16.0).strong());
-                    hint(ui, format!("Hai la {}. L'aggiornamento si installa e riavvia Ponte da solo.", crate::update::CURRENT));
-                    ui.horizontal(|ui| {
-                        let btn = egui::Button::new(RichText::new("Aggiorna ora").strong().color(Color32::WHITE)).fill(pal::INDIGO);
-                        if ui.add(btn).clicked() {
-                            crate::update::install(rel.clone());
-                        }
-                        ui.hyperlink_to("Novità", &rel.page);
-                    });
-                }
-                State::Downloading { version, done, total } => {
-                    ui.label(format!("Scaricamento della versione {version}…"));
-                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
-                }
-                State::Installing(version) => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new());
-                        ui.label(format!("Installazione della versione {version}…"));
-                    });
-                    if cfg!(target_os = "linux") {
-                        hint(ui, "Inserisci la password nella finestra di sistema per completare l'installazione.");
-                    }
-                }
-                State::Checking => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new());
-                        ui.label("Controllo aggiornamenti…");
-                    });
-                }
-                State::UpToDate => {
-                    ui.label(RichText::new(format!("Hai già l'ultima versione ({}).", crate::update::CURRENT)).color(pal::GREEN));
-                }
-                State::Failed(msg) => {
-                    ui.label(RichText::new("Aggiornamento non riuscito").color(pal::RED).strong());
-                    hint(ui, msg);
-                    if ui.small_button("Riprova").clicked() {
-                        crate::update::check(true);
-                    }
-                }
-                State::Idle => {}
+    glass::panel(ui, Some(color), |ui| match state {
+        State::Available(rel) => {
+            glass::label(
+                ui,
+                RichText::new(format!("Nuova versione {} disponibile", rel.version))
+                    .color(pal::TEXT)
+                    .size(16.0)
+                    .strong(),
+            );
+            hint(
+                ui,
+                format!(
+                    "Hai la {}. L'aggiornamento si installa e riavvia Ponte da solo.",
+                    crate::update::CURRENT
+                ),
+            );
+            // Il pulsante primario occupa tutta la riga: il link va sotto.
+            if glass::action(ui, "Aggiorna ora", true, true, false).clicked() {
+                crate::update::install(rel.clone());
             }
-        });
+            glass::hyperlink(ui, "Novità", &rel.page);
+        }
+        State::Downloading {
+            version,
+            done,
+            total,
+        } => {
+            glass::label(ui, format!("Scaricamento della versione {version}…"));
+            let frac = if total > 0 {
+                done as f32 / total as f32
+            } else {
+                0.0
+            };
+            glass::progress(ui, frac);
+        }
+        State::Installing(version) => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                glass::label(ui, format!("Installazione della versione {version}…"));
+            });
+            if cfg!(target_os = "linux") {
+                hint(ui, "Inserisci la password nella finestra di sistema per completare l'installazione.");
+            }
+        }
+        State::Checking => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                glass::label(ui, "Controllo aggiornamenti…");
+            });
+        }
+        State::UpToDate => {
+            glass::label(
+                ui,
+                RichText::new(format!(
+                    "Hai già l'ultima versione ({}).",
+                    crate::update::CURRENT
+                ))
+                .color(pal::GREEN),
+            );
+        }
+        State::Failed(msg) => {
+            glass::label(
+                ui,
+                RichText::new("Aggiornamento non riuscito")
+                    .color(pal::TEXT)
+                    .strong(),
+            );
+            hint(ui, msg);
+            if glass::small_button(ui, "Riprova").clicked() {
+                crate::update::check(true);
+            }
+        }
+        State::Idle => {}
+    });
     ui.add_space(8.0);
 }
 
 /// Riga cliccabile di un server trovato in rete: nome e IP.
 fn server_row(ui: &mut egui::Ui, f: &Found, selected: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
-    let p = ui.painter();
-    let fill = if selected {
-        pal::CYAN.gamma_multiply(0.16)
-    } else if resp.hovered() {
-        pal::CARD_HOVER
-    } else {
-        Color32::from_rgb(0x12, 0x16, 0x3B)
-    };
-    p.rect_filled(rect, CornerRadius::same(10), fill);
-    let stroke = if selected {
-        Stroke::new(1.5, pal::CYAN)
-    } else {
-        Stroke::new(1.0, pal::BORDER)
-    };
-    p.rect_stroke(rect, CornerRadius::same(10), stroke, StrokeKind::Inside);
+    let p = ui.painter_at(rect);
+    glass::choice(ui, &resp, selected);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::RadioButton,
+            ui.is_enabled(),
+            selected,
+            format!("{} · {}", f.name, f.addr),
+        )
+    });
     paint_monitor(
-        p,
+        &p,
         pos2(rect.left() + 26.0, rect.center().y + 2.0),
         24.0,
-        pal::VIOLET,
+        pal::MUTED,
         pal::BG,
     );
-    p.text(
+    let label_right = rect.right() - if selected { 96.0 } else { 14.0 };
+    let label_painter = p.with_clip_rect(Rect::from_min_max(
+        rect.min,
+        pos2(label_right, rect.bottom()),
+    ));
+    glass::text(
+        &label_painter,
         pos2(rect.left() + 50.0, rect.center().y - 9.0),
         Align2::LEFT_CENTER,
         &f.name,
         FontId::proportional(15.0),
         pal::TEXT,
     );
-    p.text(
+    glass::text(
+        &label_painter,
         pos2(rect.left() + 50.0, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
         &f.addr,
@@ -1673,12 +2018,13 @@ fn server_row(ui: &mut egui::Ui, f: &Found, selected: bool) -> bool {
         pal::MUTED,
     );
     if selected {
-        p.text(
+        glass::text(
+            &p,
             pos2(rect.right() - 14.0, rect.center().y),
             Align2::RIGHT_CENTER,
             "selezionato",
             FontId::proportional(12.5),
-            pal::CYAN,
+            pal::TEXT,
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1686,8 +2032,12 @@ fn server_row(ui: &mut egui::Ui, f: &Found, selected: bool) -> bool {
 }
 
 /// Codice di abbinamento in grande, cifra per cifra.
-fn pairing_card(ui: &mut egui::Ui) {
-    let (code, left) = crate::pairing::current_code();
+fn pairing_card(ui: &mut egui::Ui, preview: bool) {
+    let (code, left) = if preview {
+        ("482913".into(), Duration::from_secs(240))
+    } else {
+        crate::pairing::current_code()
+    };
     hint(
         ui,
         "Sull'altro PC: scegli «Client», premi «Cerca in rete», seleziona questo PC e inserisci:",
@@ -1702,14 +2052,9 @@ fn pairing_card(ui: &mut egui::Ui) {
             x += mid - gap;
         }
         let r = Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(bw, bh));
-        p.rect_filled(r, CornerRadius::same(10), pal::BG);
-        p.rect_stroke(
-            r,
-            CornerRadius::same(10),
-            Stroke::new(1.5, pal::INDIGO),
-            StrokeKind::Inside,
-        );
-        p.text(
+        p.add(glass::inset(p, r, false, 0.0));
+        glass::text(
+            p,
             r.center(),
             Align2::CENTER_CENTER,
             ch,
@@ -1724,7 +2069,7 @@ fn pairing_card(ui: &mut egui::Ui) {
             ui,
             format!("Valido ancora {mins} min · cambia dopo l'uso o dopo 3 tentativi sbagliati"),
         );
-        if ui.small_button("Nuovo codice").clicked() {
+        if glass::small_button(ui, "Nuovo codice").clicked() && !preview {
             crate::pairing::new_code();
         }
     });

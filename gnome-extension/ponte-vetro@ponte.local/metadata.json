@@ -1,0 +1,7 @@
+{
+  "uuid": "ponte-vetro@ponte.local",
+  "name": "Vetro di Ponte",
+  "description": "Sfoca ciò che sta dietro la finestra di Ponte. Non tocca le altre finestre.",
+  "shell-version": ["50"],
+  "version-name": "1"
+}

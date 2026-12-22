@@ -8,41 +8,79 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Result};
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::{
     PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, ToUnicodeEx, VkKeyScanExW, HKL,
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MAPVK_VSC_TO_VK_EX,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_LCONTROL, VK_LSHIFT, VK_MENU, VK_NUMLOCK, VK_RMENU,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, ToUnicodeEx,
+    VkKeyScanExW, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    MAPVK_VSC_TO_VK_EX, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowThreadProcessId, PostThreadMessageW, SetCursorPos,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, DEVICE_NOTIFY_CALLBACK, HC_ACTION,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
-    LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    PBT_APMSUSPEND, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, DEVICE_NOTIFY_CALLBACK,
+    EVENT_SYSTEM_DESKTOPSWITCH, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
 
 use super::{Injector, Rect, ServerPlatform};
 use crate::keys::{self, CharKey, KeySet, Level, WinKey};
 use crate::protocol::Button;
 use crate::server::engine::{Engine, Input, Verdict};
+
+/// Attiva lo sfondo acrilico sulla finestra di Ponte.
+pub fn enable_backdrop(hwnd: HWND) -> bool {
+    let set_attribute = |attribute: i32, value: i32| unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attribute as u32,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of_val(&value) as u32,
+        )
+    };
+
+    // Imposta cornice e angoli solo sui sistemi che accettano lo sfondo acrilico.
+    let result = set_attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
+    if result < 0 {
+        log::info!("Sfondo acrilico DWM non disponibile (HRESULT {result:#010x})");
+        return false;
+    }
+
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+    set_attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, TRUE);
+    set_attribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    true
+}
 
 pub fn message_box(title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -197,6 +235,20 @@ impl ServerPlatform for WinPlatform {
     fn num_lock(&self) -> Option<bool> {
         Some(unsafe { GetKeyState(i32::from(VK_NUMLOCK)) } & 1 != 0)
     }
+    fn held(&self, code: u16) -> Option<bool> {
+        let vk = match code {
+            keys::KEY_LEFTSHIFT => VK_LSHIFT,
+            keys::KEY_RIGHTSHIFT => VK_RSHIFT,
+            keys::KEY_LEFTCTRL => VK_LCONTROL,
+            keys::KEY_RIGHTCTRL => VK_RCONTROL,
+            keys::KEY_LEFTALT => VK_LMENU,
+            keys::KEY_RIGHTALT => VK_RMENU,
+            keys::KEY_LEFTMETA => VK_LWIN,
+            keys::KEY_RIGHTMETA => VK_RWIN,
+            _ => return None,
+        };
+        Some(unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+    }
     fn char_for(&self, code: u16, level: Level) -> Option<char> {
         char_for(code, level)
     }
@@ -298,6 +350,22 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
+unsafe extern "system" fn desktop_switch_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // I rilasci sul desktop protetto possono sfuggire all'hook LL.
+    DOWN.with(|d| d.borrow_mut().clear());
+    if let Some(e) = engine() {
+        e.forget_keys();
+    }
+}
+
 /// Messaggio al thread degli hook: il PC si è risvegliato.
 const WM_PONTE_RESUMED: u32 = WM_APP + 1;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -375,6 +443,18 @@ pub fn start_capture(slot: Slot) -> Result<Arc<dyn ServerPlatform>> {
                 let _ = tx.send(Err("SetWindowsHookEx fallita".into()));
                 return;
             };
+            let desktop_hook = SetWinEventHook(
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                null_mut(),
+                Some(desktop_switch_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if desktop_hook.is_null() {
+                log::warn!("notifiche di cambio desktop non disponibili (SetWinEventHook fallita)");
+            }
             HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
             let _ = tx.send(Ok(()));
             let mut msg: MSG = std::mem::zeroed();
@@ -394,6 +474,9 @@ pub fn start_capture(slot: Slot) -> Result<Arc<dyn ServerPlatform>> {
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if !desktop_hook.is_null() {
+                UnhookWinEvent(desktop_hook);
             }
         })?;
     match rx.recv() {

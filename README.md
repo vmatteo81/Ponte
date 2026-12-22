@@ -301,6 +301,21 @@ assets/              logo (SVG sorgente, PNG, ICO)
 packaging/           .desktop, regola udev, servizio systemd utente, manifest Windows
 ```
 
+## Vetro sfocato su GNOME
+
+La finestra di Ponte è trasparente. GNOME 50 non permette alle app di sfocare
+ciò che hanno dietro: lo fa la piccola estensione inclusa, solo per Ponte.
+
+```bash
+mkdir -p ~/.local/share/gnome-shell/extensions
+cp -r gnome-extension/ponte-vetro@ponte.local ~/.local/share/gnome-shell/extensions/
+```
+
+Esci e rientra nella sessione, poi attivala con
+`gnome-extensions enable ponte-vetro@ponte.local`. Senza estensione Ponte usa
+un vetro scuro più coprente. Su Windows 11 (22H2 o successivo) la sfocatura è
+quella di sistema.
+
 ## Licenza
 
 [0BSD](LICENSE): puoi usare, copiare, modificare e distribuire Ponte per qualsiasi scopo,

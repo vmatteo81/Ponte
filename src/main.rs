@@ -12,11 +12,13 @@ mod crypto;
 mod discovery;
 mod files;
 mod firewall;
+mod glass;
 mod gui;
 mod instance;
 // Tabelle Windows usate solo dalla build Windows (testate ovunque).
 #[cfg_attr(not(windows), allow(dead_code))]
 mod keys;
+mod liquid;
 mod net;
 mod pairing;
 mod platform;
@@ -119,9 +121,11 @@ fn main() {
     };
     status::init_logging(level);
     platform::init_process();
-    update::cleanup_previous();
-
     let gui_mode = matches!(cli.cmd, None | Some(Cmd::Gui { .. }));
+    if !(gui_mode && gui::preview_enabled()) {
+        update::cleanup_previous();
+    }
+
     if let Err(e) = run(cli) {
         eprintln!("errore: {e:#}");
         if gui_mode {
@@ -142,6 +146,10 @@ fn attach_console() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // L'anteprima non entra nel percorso di avvio del motore.
+    if gui::preview_enabled() && matches!(cli.cmd, None | Some(Cmd::Gui { .. })) {
+        return gui::run(PathBuf::new(), false);
+    }
     let path = cli.config.clone().unwrap_or_else(config::default_path);
     let cmd = match cli.cmd {
         Some(c) => c,

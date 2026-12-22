@@ -46,6 +46,10 @@ pub trait ServerPlatform: Send + Sync {
     fn num_lock(&self) -> Option<bool> {
         None
     }
+    /// Stato fisico del tasto, se la piattaforma lo conosce.
+    fn held(&self, _code: u16) -> Option<bool> {
+        None
+    }
     /// Carattere prodotto dal tasto `code` al `level` dato nel layout di
     /// tastiera di questo PC (None = usare il tasto fisico).
     fn char_for(&self, code: u16, level: Level) -> Option<char> {

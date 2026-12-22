@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 
-use crate::keys::KeySet;
+use crate::keys::{self, KeySet};
 use crate::platform::{Rect, ServerPlatform};
 use crate::protocol::{along_to_frac, frac_to_along, Button, Msg, Side};
 
@@ -100,6 +100,7 @@ struct Inner {
     kbd_captured: bool,
     num_lock: bool,
     num_lock_toggled: bool,
+    keypad_physical_logged: bool,
     abs_source: bool,
     last_abs: Option<(i32, i32)>,
     anchor: Option<(i32, i32)>,
@@ -186,7 +187,7 @@ impl Engine {
             if s.remote {
                 self.go_local(s, Exit::Hotkey);
             } else if s.client.is_some() {
-                self.go_remote(s, Entry::Center);
+                self.go_remote(s, Entry::Center, Some(code));
             }
             s.swallow_up.insert(code);
             return Verdict::Swallow;
@@ -236,6 +237,22 @@ impl Engine {
                 send(s, Msg::Text { code, ch });
                 return Verdict::Swallow;
             }
+            if !s.keypad_physical_logged && keys::keypad_digit(code).is_some() {
+                s.keypad_physical_logged = true;
+                if !s.num_lock {
+                    log::info!("tastierino inviato come tasto fisico (Bloc Num spento)");
+                } else {
+                    let modifiers = keys::MODIFIERS
+                        .into_iter()
+                        .filter(|&k| s.pressed.contains(k))
+                        .filter_map(keys::name_from_code)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    log::info!(
+                        "tastierino inviato come tasto fisico (modificatori premuti: {modifiers})"
+                    );
+                }
+            }
         } else if !s.remote_keys.remove(code) {
             return Verdict::Swallow;
         }
@@ -247,17 +264,15 @@ impl Engine {
     /// una scorciatoia (Ctrl+C, Alt+F, Win+E… restano tasti fisici).
     fn text_for(&self, pressed: &KeySet, num_lock: bool, code: u16) -> Option<char> {
         use crate::keys::*;
+        if let Some(digit) = keypad_digit(code) {
+            return (num_lock && !MODIFIERS.iter().any(|&k| pressed.contains(k))).then_some(digit);
+        }
         let any = |a: u16, b: u16| pressed.contains(a) || pressed.contains(b);
         let shift = any(KEY_LEFTSHIFT, KEY_RIGHTSHIFT);
         let ctrl = any(KEY_LEFTCTRL, KEY_RIGHTCTRL);
         let lalt = pressed.contains(KEY_LEFTALT);
         let altgr = pressed.contains(KEY_RIGHTALT) || (ctrl && lalt);
         let meta = any(KEY_LEFTMETA, KEY_RIGHTMETA);
-        if !shift && !ctrl && !lalt && !altgr && !meta && num_lock {
-            if let Some(digit) = keypad_digit(code) {
-                return Some(digit);
-            }
-        }
         if !is_text_key(code) || meta || (!altgr && (ctrl || lalt)) {
             return None;
         }
@@ -328,7 +343,7 @@ impl Engine {
             if let Some(p) = self.platform.cursor_pos() {
                 let b = self.platform.bounds();
                 if at_edge(self.cfg.side, b, p) {
-                    self.go_remote(s, Entry::Edge(along_edge(self.cfg.side, b, p)));
+                    self.go_remote(s, Entry::Edge(along_edge(self.cfg.side, b, p)), None);
                     return Verdict::Swallow;
                 }
             }
@@ -350,7 +365,7 @@ impl Engine {
         if self.can_switch_by_edge(s) {
             let b = self.platform.bounds();
             if at_edge(self.cfg.side, b, (x, y)) {
-                self.go_remote(s, Entry::Edge(along_edge(self.cfg.side, b, (x, y))));
+                self.go_remote(s, Entry::Edge(along_edge(self.cfg.side, b, (x, y))), None);
                 return Verdict::Swallow;
             }
         }
@@ -381,13 +396,14 @@ impl Engine {
 
     // --------------------------------------------------------------- passaggi
 
-    fn go_remote(&self, s: &mut Inner, entry: Entry) {
+    fn go_remote(&self, s: &mut Inner, entry: Entry, current_key: Option<u16>) {
         let Some(client) = &s.client else { return };
         log::info!("→ controllo a «{}»", client.name);
         crate::status::phase(crate::status::Phase::Controlling);
         s.return_pos = s.last_abs.or_else(|| self.platform.cursor_pos());
         s.num_lock = self.platform.num_lock().unwrap_or(true);
         s.num_lock_toggled = false;
+        s.keypad_physical_logged = false;
         s.remote = true;
         s.rem = (0.0, 0.0);
         if s.abs_source {
@@ -395,6 +411,16 @@ impl Engine {
             let c = self.platform.bounds().center();
             self.platform.warp(c.0, c.1);
             s.anchor = Some(c);
+        }
+        // Nell'hook LL lo stato fisico non include ancora il tasto in corso.
+        for code in keys::MODIFIERS {
+            if Some(code) != current_key
+                && (s.pressed.contains(code) || s.local_keys.contains(code))
+                && self.platform.held(code) == Some(false)
+            {
+                s.pressed.remove(code);
+                s.local_keys.remove(code);
+            }
         }
         s.kbd_captured = s.local_keys.is_empty();
         self.platform.capture(true, s.kbd_captured);
@@ -419,10 +445,7 @@ impl Engine {
         s.remote = false;
         crate::status::phase(crate::status::Phase::Connected);
         if exit != Exit::Disconnected {
-            let keys: Vec<u16> = s.remote_keys.iter().collect();
-            for code in keys {
-                send(s, Msg::Key { code, down: false });
-            }
+            release_remote_keys(s);
             for b in Button::ALL {
                 if s.remote_buttons & b.bit() != 0 {
                     send(
@@ -524,11 +547,25 @@ impl Engine {
         let mut g = self.lock();
         let s = &mut *g;
         self.go_local(s, Exit::Hotkey);
-        s.pressed.clear();
-        s.local_keys.clear();
-        s.swallow_up.clear();
+        self.clear_keys(s);
         s.local_buttons = 0;
         s.cooldown_until = None;
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn forget_keys(&self) {
+        self.clear_keys(&mut self.lock());
+    }
+
+    fn clear_keys(&self, s: &mut Inner) {
+        if s.remote {
+            release_remote_keys(s);
+        }
+        s.pressed.clear();
+        s.local_keys.clear();
+        s.remote_keys.clear();
+        s.swallow_up.clear();
+        self.maybe_capture_keyboards(s);
     }
 
     pub fn client_left(&self, id: u64, along: u16) {
@@ -549,6 +586,12 @@ impl Engine {
         if g.client.as_ref().map(|c| c.id) == Some(id) {
             send(&g, msg);
         }
+    }
+}
+
+fn release_remote_keys(s: &Inner) {
+    for code in s.remote_keys.iter() {
+        send(s, Msg::Key { code, down: false });
     }
 }
 
@@ -609,6 +652,7 @@ mod tests {
         /// Layout finto: (tasto, livello) → carattere.
         layout: Vec<(u16, Level, char)>,
         num_lock: Option<bool>,
+        held: Vec<(u16, bool)>,
     }
 
     impl ServerPlatform for Fake {
@@ -631,6 +675,12 @@ mod tests {
         }
         fn num_lock(&self) -> Option<bool> {
             self.num_lock
+        }
+        fn held(&self, code: u16) -> Option<bool> {
+            self.held
+                .iter()
+                .find(|(k, _)| *k == code)
+                .map(|(_, held)| *held)
         }
         fn char_for(&self, code: u16, level: Level) -> Option<char> {
             self.layout
@@ -896,6 +946,100 @@ mod tests {
                 Msg::Wheel { dx: 0, dy: 120 }
             ]
         );
+    }
+
+    #[test]
+    fn keypad_after_edge_switch_ignores_stale_modifier() {
+        let (fake, e, rx) = setup_with(Fake {
+            held: vec![(29, false)],
+            ..Fake::default()
+        });
+        key(&e, 29, true); // Il rilascio del Ctrl è andato perso.
+        assert_eq!(
+            e.input(Input::MotionAbs { x: 1919, y: 540 }),
+            Verdict::Swallow
+        );
+        drain(&rx);
+        key(&e, 72, true);
+        assert_eq!(drain(&rx), vec![Msg::Text { code: 72, ch: '8' }]);
+        assert_eq!(fake.captures.lock().unwrap().last(), Some(&(true, true)));
+    }
+
+    #[test]
+    fn keypad_after_edge_switch_respects_held_modifier() {
+        let (fake, e, rx) = setup_with(Fake {
+            held: vec![(29, true)],
+            ..Fake::default()
+        });
+        key(&e, 29, true);
+        e.input(Input::MotionAbs { x: 1919, y: 540 });
+        assert_eq!(fake.captures.lock().unwrap().last(), Some(&(true, false)));
+        drain(&rx);
+        key(&e, 72, true);
+        assert_eq!(
+            drain(&rx),
+            vec![Msg::Key {
+                code: 72,
+                down: true
+            }]
+        );
+        assert_eq!(key(&e, 29, false), Verdict::Pass);
+        assert_eq!(fake.captures.lock().unwrap().last(), Some(&(true, true)));
+    }
+
+    #[test]
+    fn keypad_after_hotkey_respects_modifier_from_current_event() {
+        let (fake, e, rx) = setup_with(Fake {
+            // GetAsyncKeyState non vede ancora il RightShift dell'evento in corso.
+            held: vec![(97, false), (54, false)],
+            ..Fake::default()
+        });
+        key(&e, 97, true);
+        assert_eq!(key(&e, 54, true), Verdict::Swallow);
+        assert!(e.is_remote());
+        assert_eq!(fake.captures.lock().unwrap().last(), Some(&(true, true)));
+        drain(&rx);
+        key(&e, 72, true);
+        assert_eq!(
+            drain(&rx),
+            vec![Msg::Key {
+                code: 72,
+                down: true
+            }]
+        );
+        key(&e, 72, false);
+        assert_eq!(key(&e, 54, false), Verdict::Swallow);
+        drain(&rx);
+        key(&e, 72, true);
+        assert_eq!(drain(&rx), vec![Msg::Text { code: 72, ch: '8' }]);
+    }
+
+    #[test]
+    fn forget_keys_releases_remote_keys_and_restores_keypad_text() {
+        let (fake, e, rx) = setup();
+        key(&e, 97, true);
+        key(&e, 54, true);
+        key(&e, 29, true);
+        key(&e, 30, true);
+        drain(&rx);
+        e.forget_keys();
+        assert!(e.is_remote());
+        assert_eq!(
+            drain(&rx),
+            vec![
+                Msg::Key {
+                    code: 29,
+                    down: false
+                },
+                Msg::Key {
+                    code: 30,
+                    down: false
+                }
+            ]
+        );
+        assert_eq!(fake.captures.lock().unwrap().last(), Some(&(true, true)));
+        key(&e, 72, true);
+        assert_eq!(drain(&rx), vec![Msg::Text { code: 72, ch: '8' }]);
     }
 
     #[test]
