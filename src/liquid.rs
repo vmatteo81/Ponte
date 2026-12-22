@@ -11,6 +11,8 @@ use eframe::{
     glow::{self, HasContext as _},
 };
 
+use crate::glass::palette;
+
 // Attenua anche il testo nero sul desktop bianco dietro la lastra.
 const PLAIN_ALPHA: f32 = 0.74;
 const BLURRED_ALPHA: f32 = 0.44;
@@ -20,6 +22,20 @@ pub enum Backdrop {
     #[default]
     Plain,
     Blurred,
+    /// Linux senza estensione: finestra bianca e opaca, tema chiaro.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    White,
+}
+
+/// Come si disegna una superficie nel tema chiaro.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Flat {
+    Window,
+    Card,
+    Control,
+    Primary,
+    Track,
+    Knob,
 }
 
 impl Backdrop {
@@ -34,11 +50,13 @@ impl Backdrop {
 
     pub fn surface(self, maximized: bool) -> Surface {
         let (radius, alpha) = match self {
-            Self::Plain => (28.0, PLAIN_ALPHA),
+            Self::Plain | Self::White => (28.0, PLAIN_ALPHA),
             // Windows arrotonda da sé; su GNOME l'estensione usa lo stesso raggio.
             Self::Blurred => (if cfg!(windows) { 8.0 } else { 28.0 }, BLURRED_ALPHA),
         };
-        Surface::new(if maximized { 0.0 } else { radius }, alpha)
+        let mut surface = Surface::new(if maximized { 0.0 } else { radius }, alpha);
+        surface.flat = Flat::Window;
+        surface
     }
 }
 
@@ -57,6 +75,7 @@ pub struct Surface {
     pub shine: f32,
     pub hover: f32,
     pub pressed: f32,
+    pub flat: Flat,
 }
 
 impl Surface {
@@ -70,6 +89,7 @@ impl Surface {
             shine: 1.0,
             hover: 0.0,
             pressed: 0.0,
+            flat: Flat::Control,
         }
     }
 
@@ -102,6 +122,9 @@ pub fn shape(painter: &Painter, rect: Rect, mut surface: Surface) -> Shape {
 
     surface.radius = surface.radius.min(rect.width().min(rect.height()) * 0.5);
     surface.bevel = surface.bevel.min(rect.width().min(rect.height()) * 0.46);
+    if palette::is_light() {
+        return flat(rect, surface);
+    }
     let ctx = painter.ctx();
     let viewport = ctx.viewport_rect();
     let light = ctx
@@ -122,6 +145,31 @@ pub fn shape(painter: &Painter, rect: Rect, mut surface: Surface) -> Shape {
     } else {
         mesh(rect, surface, light, pixel)
     }
+}
+
+/// Tema chiaro: niente vetro, solo riempimento e contorno.
+fn flat(rect: Rect, surface: Surface) -> Shape {
+    let ink = |alpha: f32| Color32::from_black_alpha((alpha * 255.0) as u8);
+    let touch = 0.035 * surface.hover + 0.05 * surface.pressed;
+    let radius = surface.radius.round() as u8;
+    let (fill, border) = match surface.flat {
+        Flat::Window => (palette::bg(), ink(0.16)),
+        Flat::Card => (palette::well(), ink(0.08 + touch)),
+        Flat::Control => (Color32::WHITE, ink(0.14 + 2.0 * touch)),
+        Flat::Primary => (
+            palette::accent().lerp_to_gamma(Color32::BLACK, 2.0 * touch),
+            Color32::TRANSPARENT,
+        ),
+        Flat::Track => (surface.tint, ink(0.10)),
+        Flat::Knob => (Color32::WHITE, ink(0.12)),
+    };
+    Shape::Rect(egui::epaint::RectShape::new(
+        rect,
+        radius,
+        fill,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    ))
 }
 
 const FRAGMENT: &str = r#"

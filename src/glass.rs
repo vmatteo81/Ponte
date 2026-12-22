@@ -7,23 +7,48 @@ use eframe::egui::{
     Response, Sense, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Ui,
 };
 
-use crate::liquid::{self, Backdrop, Surface};
+use crate::liquid::{self, Backdrop, Flat, Surface};
 
 pub mod palette {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::Color32;
 
-    pub const BG: Color32 = Color32::from_gray(18);
-    pub const WELL: Color32 = Color32::from_gray(29);
-    pub const TEXT: Color32 = Color32::WHITE;
-    pub const MUTED: Color32 = Color32::from_gray(235);
-    pub const CYAN: Color32 = Color32::from_rgb(116, 231, 248);
-    pub const GREEN: Color32 = Color32::from_rgb(107, 235, 184);
-    pub const AMBER: Color32 = Color32::from_rgb(255, 215, 132);
-    pub const RED: Color32 = Color32::from_rgb(255, 176, 184);
-    pub const BORDER: Color32 = Color32::from_rgba_premultiplied(42, 42, 42, 42);
+    static LIGHT: AtomicBool = AtomicBool::new(false);
+
+    /// Testo bianco sul vetro, scuro sul fondo bianco.
+    pub fn is_light() -> bool {
+        LIGHT.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_light(light: bool) {
+        LIGHT.store(light, Ordering::Relaxed);
+    }
+
+    macro_rules! colors {
+        ($($name:ident: $dark:expr, $light:expr;)*) => {
+            $(pub fn $name() -> Color32 {
+                if is_light() { $light } else { $dark }
+            })*
+        };
+    }
+
+    // nome: sul vetro, sul bianco
+    colors! {
+        bg: Color32::from_gray(18), Color32::WHITE;
+        well: Color32::from_gray(29), Color32::from_rgb(246, 248, 251);
+        text: Color32::WHITE, Color32::from_rgb(20, 25, 36);
+        muted: Color32::from_gray(235), Color32::from_rgb(78, 87, 104);
+        cyan: Color32::from_rgb(116, 231, 248), Color32::from_rgb(0, 103, 143);
+        green: Color32::from_rgb(107, 235, 184), Color32::from_rgb(10, 113, 76);
+        amber: Color32::from_rgb(255, 215, 132), Color32::from_rgb(143, 80, 0);
+        red: Color32::from_rgb(255, 176, 184), Color32::from_rgb(180, 28, 38);
+        border: Color32::from_rgba_premultiplied(42, 42, 42, 42), Color32::from_rgb(218, 223, 231);
+        accent: Color32::WHITE, Color32::from_rgb(38, 98, 235);
+    }
 }
 
-use palette::*;
+use palette as pal;
 
 const CARD_RADIUS: f32 = 18.0;
 const CARD_ALPHA: f32 = 0.22;
@@ -31,29 +56,57 @@ const CARD_GLAZE: f32 = 0.05;
 const PILL_ALPHA: f32 = 0.38;
 const CONTROL_RADIUS: f32 = 11.0;
 
+/// Velo per gli stati dei controlli: chiaro sul vetro, scuro sul bianco.
+fn veil(alpha: u8) -> Color32 {
+    if pal::is_light() {
+        Color32::from_black_alpha(alpha)
+    } else {
+        Color32::from_white_alpha(alpha)
+    }
+}
+
+/// Cambia fondo della finestra e, se serve, il tema.
+pub fn set_backdrop(ctx: &egui::Context, backdrop: Backdrop) {
+    backdrop.set(ctx);
+    let light = matches!(backdrop, Backdrop::White);
+    if light != pal::is_light() {
+        pal::set_light(light);
+        setup(ctx);
+        ctx.request_repaint();
+    }
+}
+
 pub fn setup(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
+    let mut v = if pal::is_light() {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     v.panel_fill = Color32::TRANSPARENT;
-    v.window_fill = WELL;
-    v.extreme_bg_color = WELL;
-    v.faint_bg_color = Color32::from_white_alpha(14);
-    v.text_edit_bg_color = Some(WELL);
-    v.override_text_color = Some(TEXT);
-    v.hyperlink_color = CYAN;
-    v.selection.bg_fill = Color32::from_rgb(48, 77, 82);
-    v.selection.stroke = Stroke::new(1.0, CYAN);
+    v.window_fill = pal::well();
+    v.extreme_bg_color = pal::well();
+    v.faint_bg_color = veil(14);
+    v.text_edit_bg_color = Some(pal::well());
+    v.override_text_color = Some(pal::text());
+    v.hyperlink_color = pal::cyan();
+    v.selection.bg_fill = if pal::is_light() {
+        Color32::from_rgb(196, 219, 255)
+    } else {
+        Color32::from_rgb(48, 77, 82)
+    };
+    v.selection.stroke = Stroke::new(1.0, pal::cyan());
     for (widget, alpha, border) in [
-        (&mut v.widgets.noninteractive, 12, BORDER),
-        (&mut v.widgets.inactive, 20, BORDER),
-        (&mut v.widgets.hovered, 33, Color32::from_white_alpha(82)),
-        (&mut v.widgets.active, 25, CYAN),
-        (&mut v.widgets.open, 20, BORDER),
+        (&mut v.widgets.noninteractive, 12, pal::border()),
+        (&mut v.widgets.inactive, 20, pal::border()),
+        (&mut v.widgets.hovered, 33, veil(82)),
+        (&mut v.widgets.active, 25, pal::cyan()),
+        (&mut v.widgets.open, 20, pal::border()),
     ] {
         widget.corner_radius = CornerRadius::same(CONTROL_RADIUS as u8);
-        widget.bg_fill = Color32::from_white_alpha(alpha);
+        widget.bg_fill = veil(alpha);
         widget.weak_bg_fill = widget.bg_fill;
         widget.bg_stroke = Stroke::new(1.0, border);
-        widget.fg_stroke = Stroke::new(1.0, MUTED);
+        widget.fg_stroke = Stroke::new(1.0, pal::muted());
         widget.expansion = 0.0;
     }
     ctx.set_visuals(v);
@@ -81,6 +134,9 @@ pub fn setup(ctx: &egui::Context) {
 }
 
 fn shadow(painter: &Painter, pos: Pos2, galley: &Arc<egui::Galley>) {
+    if pal::is_light() {
+        return;
+    }
     for (offset, opacity) in [(vec2(-0.45, 0.5), 102), (vec2(0.55, 1.15), 142)] {
         painter.galley_with_override_text_color(
             pos + offset,
@@ -150,7 +206,11 @@ pub fn hyperlink(ui: &mut Ui, title: &str, url: &str) {
         .layout_in_ui(ui);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), title));
     if ui.is_rect_visible(response.rect) {
-        let color = if response.has_focus() { CYAN } else { TEXT };
+        let color = if response.has_focus() {
+            pal::cyan()
+        } else {
+            pal::text()
+        };
         shadow(ui.painter(), pos, &layout);
         let underline = if response.hovered() || response.has_focus() {
             Stroke::new(1.0, color)
@@ -191,7 +251,7 @@ pub fn progress(ui: &mut Ui, progress: f32) {
             Align2::LEFT_CENTER,
             format!("{}%", (fraction * 100.0) as usize),
             TextStyle::Button.resolve(ui.style()),
-            TEXT,
+            pal::text(),
         );
     }
 }
@@ -204,7 +264,7 @@ pub fn collapse(ui: &mut Ui, title: &str, size: f32, add: impl FnOnce(&mut Ui)) 
     let layout = ui.painter().layout(
         title.to_owned(),
         FontId::proportional(size),
-        MUTED,
+        pal::muted(),
         (ui.available_width() - ui.spacing().indent).max(1.0),
     );
     let indent = ui.spacing().indent;
@@ -244,7 +304,7 @@ pub fn collapse(ui: &mut Ui, title: &str, size: f32, add: impl FnOnce(&mut Ui)) 
                 rect.center().y - layout.size().y * 0.5,
             ),
             layout,
-            MUTED,
+            pal::muted(),
         );
     }
     state.show_body_indented(&response, ui, add);
@@ -258,6 +318,7 @@ pub fn window(ui: &Ui, rect: Rect, maximized: bool) {
 fn card_surface() -> Surface {
     let mut surface = Surface::new(CARD_RADIUS, CARD_ALPHA);
     surface.glaze = CARD_GLAZE;
+    surface.flat = Flat::Card;
     surface
 }
 
@@ -294,7 +355,7 @@ fn focus(painter: &Painter, rect: Rect, radius: f32) {
     painter.rect_stroke(
         rect,
         radius.round() as u8,
-        Stroke::new(1.5, CYAN),
+        Stroke::new(1.5, pal::cyan()),
         StrokeKind::Inside,
     );
 }
@@ -321,14 +382,18 @@ pub fn choice(ui: &Ui, response: &Response, selected: bool) {
         ui.painter().rect_stroke(
             response.rect.shrink(1.0),
             CARD_RADIUS as u8 - 1,
-            Stroke::new(1.0, Color32::from_white_alpha(98)),
+            if pal::is_light() {
+                Stroke::new(2.0, pal::accent())
+            } else {
+                Stroke::new(1.0, Color32::from_white_alpha(98))
+            },
             StrokeKind::Inside,
         );
     }
 }
 
 pub fn checkmark(p: &Painter, center: Pos2) {
-    let stroke = Stroke::new(1.8, TEXT);
+    let stroke = Stroke::new(1.8, pal::text());
     p.line(
         vec![
             center + vec2(-4.3, 0.0),
@@ -342,6 +407,20 @@ pub fn checkmark(p: &Painter, center: Pos2) {
 pub fn inset(painter: &Painter, rect: Rect, focused: bool, hover: f32) -> Shape {
     let pixel = 1.0 / painter.ctx().pixels_per_point();
     let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    if pal::is_light() {
+        let border = if focused {
+            Stroke::new(1.5, pal::accent())
+        } else {
+            Stroke::new(1.0, Color32::from_black_alpha((42.0 + 34.0 * hover) as u8))
+        };
+        return Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            radius,
+            Color32::WHITE,
+            border,
+            StrokeKind::Inside,
+        ));
+    }
     Shape::Vec(vec![
         Shape::rect_filled(rect, radius, Color32::from_black_alpha(155)),
         Shape::rect_stroke(
@@ -354,7 +433,7 @@ pub fn inset(painter: &Painter, rect: Rect, focused: bool, hover: f32) -> Shape 
             rect.shrink(pixel),
             radius,
             if focused {
-                Stroke::new(1.5, CYAN)
+                Stroke::new(1.5, pal::cyan())
             } else {
                 Stroke::new(
                     pixel,
@@ -393,7 +472,11 @@ pub fn small_button(ui: &mut Ui, label: &str) -> Response {
 
 pub fn action(ui: &mut Ui, label: &str, enabled: bool, primary: bool, small: bool) -> Response {
     let enabled = enabled && ui.is_enabled();
-    let color = if enabled { TEXT } else { MUTED };
+    let color = match enabled {
+        true if primary && pal::is_light() => Color32::WHITE,
+        true => pal::text(),
+        false => pal::muted(),
+    };
     let layout = ui.painter().layout(
         label.into(),
         FontId::proportional(if small { 12.5 } else { 15.0 }),
@@ -423,6 +506,9 @@ pub fn action(ui: &mut Ui, label: &str, enabled: bool, primary: bool, small: boo
         let mut surface = Surface::new(rect.height() * 0.5, if prominent { 0.46 } else { 0.47 });
         surface.glaze = if prominent { 0.22 } else { 0.025 };
         surface.shine = if prominent { 1.35 } else { 0.93 };
+        if prominent {
+            surface.flat = Flat::Primary;
+        }
         interactive_surface(ui, &response, surface);
         galley(
             ui.painter(),
@@ -447,7 +533,7 @@ pub fn window_button(ui: &mut Ui, label: &str, close: bool) -> Response {
     surface.glaze = 0.045;
     interactive_surface(ui, &response, surface);
     let center = rect.center();
-    let stroke = Stroke::new(1.65, TEXT);
+    let stroke = Stroke::new(1.65, pal::text());
     if close {
         ui.painter()
             .line_segment([center + vec2(-4.0, -4.0), center + vec2(4.0, 4.0)], stroke);
@@ -467,7 +553,7 @@ pub fn toggle(ui: &mut Ui, value: &mut bool, label: impl Into<String>) -> Respon
     let layout = ui.painter().layout(
         label.clone(),
         FontId::proportional(15.0),
-        TEXT,
+        pal::text(),
         (ui.available_width() - 53.0).max(1.0),
     );
     let (rect, mut response) = ui.allocate_exact_size(
@@ -490,7 +576,13 @@ pub fn toggle(ui: &mut Ui, value: &mut bool, label: impl Into<String>) -> Respon
         let p = ui.painter();
         let mut surface = Surface::new(11.5, 0.54);
         surface.bevel = 6.0;
-        surface.tint = Color32::WHITE.lerp_to_gamma(GREEN, t);
+        let off = if pal::is_light() {
+            Color32::from_gray(200)
+        } else {
+            Color32::WHITE
+        };
+        surface.flat = Flat::Track;
+        surface.tint = off.lerp_to_gamma(pal::green(), t);
         surface.glaze = egui::lerp(0.025..=0.28, t);
         interaction(ui, &response, &mut surface);
         p.add(liquid::shape(p, track, surface));
@@ -502,6 +594,7 @@ pub fn toggle(ui: &mut Ui, value: &mut bool, label: impl Into<String>) -> Respon
             vec2(18.0 + 20.0 * t * (1.0 - t), 17.0),
         );
         let mut knob_glass = Surface::new(8.5, 0.23);
+        knob_glass.flat = Flat::Knob;
         knob_glass.bevel = 6.0;
         knob_glass.glaze = 0.57;
         knob_glass.shine = 1.3;
@@ -513,7 +606,7 @@ pub fn toggle(ui: &mut Ui, value: &mut bool, label: impl Into<String>) -> Respon
             p,
             pos2(rect.left() + 53.0, rect.center().y - layout.size().y * 0.5),
             layout,
-            TEXT,
+            pal::text(),
         );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -555,7 +648,7 @@ mod tests {
             ("lastra", white),
             ("scheda", composite(white, card_surface())),
         ] {
-            for (name, text) in [("TEXT", TEXT), ("MUTED", MUTED)] {
+            for (name, text) in [("TEXT", pal::text()), ("MUTED", pal::muted())] {
                 let ratio = contrast(f32::from(text.r()) / 255.0, background);
                 assert!(
                     ratio >= 4.5,
@@ -568,5 +661,30 @@ mod tests {
             ratio <= 2.2,
             "testo del desktop attraverso la lastra: {ratio:.2}:1, massimo 2,2:1"
         );
+
+        // Tema chiaro: testi e stati sul bianco, sulle schede e sul primario.
+        let rgb = |c: Color32| {
+            0.2126 * luminance(f32::from(c.r()) / 255.0)
+                + 0.7152 * luminance(f32::from(c.g()) / 255.0)
+                + 0.0722 * luminance(f32::from(c.b()) / 255.0)
+        };
+        pal::set_light(true);
+        let texts = [
+            pal::text(),
+            pal::muted(),
+            pal::cyan(),
+            pal::green(),
+            pal::amber(),
+            pal::red(),
+            pal::accent(),
+        ];
+        let backgrounds = [pal::bg(), pal::well()];
+        pal::set_light(false);
+        for background in backgrounds {
+            for text in texts {
+                let ratio = (rgb(background) + 0.05) / (rgb(text) + 0.05);
+                assert!(ratio >= 4.5, "{text:?} su {background:?}: {ratio:.2}:1");
+            }
+        }
     }
 }

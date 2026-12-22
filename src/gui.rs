@@ -18,6 +18,8 @@ use crate::glass::{self, palette as pal};
 use crate::liquid;
 use crate::protocol::Side;
 use crate::status::{self, Phase};
+#[cfg(target_os = "linux")]
+use crate::vetro;
 
 const LOGO_PNG: &[u8] = include_bytes!("../assets/ponte-256.png");
 const PREVIEW_SECRET: &str = "ponte-anteprima-00000000";
@@ -45,19 +47,33 @@ fn window_backdrop(_cc: &eframe::CreationContext<'_>) -> liquid::Backdrop {
         }
     }
     #[cfg(target_os = "linux")]
-    if gnome_blur() {
-        return liquid::Backdrop::Blurred;
-    }
+    return linux_backdrop(glass_state());
+    #[cfg(not(target_os = "linux"))]
     liquid::Backdrop::Plain
 }
 
-/// L'estensione «Vetro di Ponte» sta sfocando lo schermo dietro la finestra?
-/// Finché è attiva tiene un file nella cartella di sessione.
+/// Trasparente solo se l'estensione GNOME sfoca lo schermo, altrimenti bianca.
 #[cfg(target_os = "linux")]
-fn gnome_blur() -> bool {
-    std::env::var("PONTE_BLUR").as_deref() == Ok("1")
-        || std::env::var_os("XDG_RUNTIME_DIR")
-            .is_some_and(|dir| std::path::Path::new(&dir).join("ponte-vetro").exists())
+fn linux_backdrop(state: vetro::State) -> liquid::Backdrop {
+    if state == vetro::State::Active {
+        liquid::Backdrop::Blurred
+    } else {
+        liquid::Backdrop::White
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn glass_state() -> vetro::State {
+    if preview_enabled() {
+        // Le anteprime non dipendono dal desktop su cui girano.
+        match std::env::var("PONTE_SCREENSHOT_GLASS").as_deref() {
+            Ok("available") => return vetro::State::Available,
+            Ok("pending") => return vetro::State::Pending,
+            Ok("unsupported") => return vetro::State::Unsupported,
+            _ => {}
+        }
+    }
+    vetro::state()
 }
 
 /// C'è un display su cui aprire la finestra?
@@ -172,6 +188,13 @@ struct App {
     minimize_pending: bool,
     /// Un'altra istanza ha chiesto di mostrare la finestra.
     show_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    glass: vetro::State,
+    /// Proposta dell'estensione rimandata: resta nei dettagli.
+    #[cfg(target_os = "linux")]
+    glass_declined: bool,
+    #[cfg(target_os = "linux")]
+    glass_error: Option<String>,
 }
 
 impl App {
@@ -182,8 +205,8 @@ impl App {
         native_wayland: bool,
     ) -> Self {
         let egui_ctx = &cc.egui_ctx;
-        window_backdrop(cc).set(egui_ctx);
         glass::setup(egui_ctx);
+        glass::set_backdrop(egui_ctx, window_backdrop(cc));
         let glass_program = liquid::install(egui_ctx, cc.gl.as_deref());
         let preview = preview_enabled();
         let ctx = egui_ctx.clone();
@@ -249,10 +272,21 @@ impl App {
             fw_checked: -100.0,
             minimize_pending: minimized,
             show_requested,
+            #[cfg(target_os = "linux")]
+            glass: glass_state(),
+            #[cfg(target_os = "linux")]
+            glass_declined: false,
+            #[cfg(target_os = "linux")]
+            glass_error: None,
         };
         if preview {
             app.setup_preview();
             return app;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            app.glass_declined = app.glass_declined_file().exists();
+            vetro::refresh_installed();
         }
 
         if path.exists() {
@@ -630,10 +664,9 @@ impl App {
     fn paint(&mut self, ui: &mut egui::Ui) {
         // L'estensione si può accendere e spegnere mentre Ponte è aperto.
         #[cfg(target_os = "linux")]
-        if gnome_blur() {
-            liquid::Backdrop::Blurred.set(ui.ctx());
-        } else {
-            liquid::Backdrop::Plain.set(ui.ctx());
+        {
+            self.glass = glass_state();
+            glass::set_backdrop(ui.ctx(), linux_backdrop(self.glass));
         }
         let viewport = ui.ctx().viewport_rect();
         let maximized = ui.input(|i| i.viewport().maximized == Some(true));
@@ -665,6 +698,8 @@ impl App {
                     if !self.preview {
                         update_banner(ui);
                     }
+                    #[cfg(target_os = "linux")]
+                    self.glass_banner(ui);
                     match self.view {
                         View::Setup => self.setup_view(ui),
                         View::Status => self.status_view(ui),
@@ -672,6 +707,75 @@ impl App {
                     ui.add_space(14.0);
                 });
             });
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl App {
+    fn glass_declined_file(&self) -> PathBuf {
+        self.path.with_file_name("vetro-rimandato")
+    }
+
+    /// Primo avvio: propone l'estensione che rende trasparente la finestra.
+    fn glass_banner(&mut self, ui: &mut egui::Ui) {
+        let title = |ui: &mut egui::Ui, text: &str| {
+            glass::label(
+                ui,
+                RichText::new(text).color(pal::text()).size(16.0).strong(),
+            );
+        };
+        match self.glass {
+            vetro::State::Available if !self.glass_declined => {
+                glass::panel(ui, Some(pal::cyan()), |ui| {
+                    title(ui, "Attiva la finestra di vetro");
+                    hint(
+                        ui,
+                        "Ponte può diventare trasparente e sfocare il desktop che ha dietro. \
+                         Serve una piccola estensione di GNOME: agisce solo sulla finestra di \
+                         Ponte e si toglie quando vuoi.",
+                    );
+                    if glass::action(ui, "Installa l'estensione", true, true, false).clicked() {
+                        self.install_glass();
+                    }
+                    self.glass_failure(ui);
+                    if glass::small_button(ui, "Non ora").clicked() {
+                        self.glass_declined = true;
+                        if !self.preview {
+                            if let Err(e) = std::fs::write(self.glass_declined_file(), "") {
+                                log::warn!("scelta sull'estensione non salvata: {e}");
+                            }
+                        }
+                    }
+                });
+            }
+            vetro::State::Pending => {
+                glass::panel(ui, Some(pal::green()), |ui| {
+                    title(ui, "Estensione installata");
+                    hint(
+                        ui,
+                        "Esci dalla sessione e rientra: da lì in poi la finestra sarà trasparente. \
+                         Intanto Ponte funziona normalmente.",
+                    );
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn glass_failure(&self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.glass_error {
+            glass::label(ui, RichText::new(error).color(pal::red()).size(13.0));
+        }
+    }
+
+    fn install_glass(&mut self) {
+        if self.preview {
+            std::env::set_var("PONTE_SCREENSHOT_GLASS", "pending");
+            return;
+        }
+        self.glass_error = vetro::install()
+            .err()
+            .map(|e| format!("Installazione non riuscita: {e:#}"));
     }
 }
 
@@ -754,11 +858,17 @@ fn resize_edges(ui: &egui::Ui, rect: Rect) {
 
 fn section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(6.0);
-    glass::label(ui, RichText::new(text).size(16.0).color(pal::TEXT).strong());
+    glass::label(
+        ui,
+        RichText::new(text).size(16.0).color(pal::text()).strong(),
+    );
 }
 
 fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
-    glass::label(ui, RichText::new(text.into()).color(pal::MUTED).size(13.0));
+    glass::label(
+        ui,
+        RichText::new(text.into()).color(pal::muted()).size(13.0),
+    );
 }
 
 /// Pillola colorata con pallino e testo.
@@ -766,7 +876,7 @@ fn badge(ui: &mut egui::Ui, color: Color32, text: &str) {
     let font = FontId::proportional(13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font, pal::TEXT);
+        .layout_no_wrap(text.to_string(), font, pal::text());
     let size = vec2(galley.size().x + 38.0, 28.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
@@ -776,7 +886,7 @@ fn badge(ui: &mut egui::Ui, color: Color32, text: &str) {
         p,
         pos2(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
         galley,
-        pal::TEXT,
+        pal::text(),
     );
 }
 
@@ -818,7 +928,7 @@ fn paint_cursor(p: &egui::Painter, tip: egui::Pos2, s: f32, color: Color32) {
     p.add(egui::Shape::convex_polygon(
         pts,
         color,
-        Stroke::new(1.5, pal::BG),
+        Stroke::new(1.5, pal::bg()),
     ));
 }
 
@@ -906,13 +1016,13 @@ fn status_bridge(ui: &egui::Ui, rect: Rect, side: Side, phase: Phase, color: Col
         for (radius, light) in [
             (9.0, color.gamma_multiply(0.15)),
             (5.0, color.gamma_multiply(0.44)),
-            (2.5, pal::TEXT),
+            (2.5, pal::text()),
         ] {
             p.circle_filled(pulse, radius, light);
         }
     }
-    for (position, accent) in [(server, pal::MUTED), (client, color)] {
-        paint_monitor(&p, position, 64.0, accent, pal::WELL);
+    for (position, accent) in [(server, pal::muted()), (client, color)] {
+        paint_monitor(&p, position, 64.0, accent, pal::well());
         p.circle_filled(position + vec2(21.0, 7.0), 2.0, accent);
     }
 }
@@ -921,20 +1031,20 @@ fn status_bridge(ui: &egui::Ui, rect: Rect, side: Side, phase: Phase, color: Col
 fn role_card(ui: &mut egui::Ui, selected: bool, title: &str, body: &str, server: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 126.0), Sense::click());
     let p = ui.painter_at(rect);
-    let accent = pal::MUTED;
+    let accent = pal::muted();
     glass::choice(ui, &resp, selected);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, title)
     });
 
     let icon_c = pos2(rect.left() + 36.0, rect.top() + 34.0);
-    paint_monitor(&p, icon_c, 38.0, accent, pal::BG);
+    paint_monitor(&p, icon_c, 38.0, accent, pal::bg());
     if server {
         // tastiera sotto il monitor
         let kb = Rect::from_center_size(icon_c + vec2(0.0, 22.0), vec2(30.0, 5.0));
         p.rect_filled(kb, CornerRadius::same(2), accent.gamma_multiply(0.7));
     } else {
-        paint_cursor(&p, icon_c + vec2(2.0, -8.0), 15.0, pal::TEXT);
+        paint_cursor(&p, icon_c + vec2(2.0, -8.0), 15.0, pal::text());
     }
     if selected {
         let c = pos2(rect.right() - 15.0, rect.top() + 17.0);
@@ -946,19 +1056,19 @@ fn role_card(ui: &mut egui::Ui, selected: bool, title: &str, body: &str, server:
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(19.0),
-        pal::TEXT,
+        pal::text(),
     );
     let galley = p.layout(
         body.to_string(),
         FontId::proportional(13.5),
-        pal::MUTED,
+        pal::muted(),
         rect.width() - 32.0,
     );
     glass::galley(
         &p,
         pos2(rect.left() + 18.0, rect.top() + 64.0),
         galley,
-        pal::MUTED,
+        pal::muted(),
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
@@ -1003,7 +1113,7 @@ fn side_picker(ui: &mut egui::Ui, side: &mut Side) {
                 Side::Top => (pos2(c.x, me.top()), pos2(c.x, r.bottom())),
                 Side::Bottom => (pos2(c.x, me.bottom()), pos2(c.x, r.top())),
             };
-            p.line_segment([a, b], Stroke::new(4.0, pal::MUTED));
+            p.line_segment([a, b], Stroke::new(4.0, pal::muted()));
         }
         let label = if selected { "Altro PC" } else { "qui?" };
         glass::choice(ui, &resp, selected);
@@ -1024,7 +1134,7 @@ fn side_picker(ui: &mut egui::Ui, side: &mut Side) {
             Align2::CENTER_CENTER,
             label,
             FontId::proportional(14.0),
-            if selected { pal::TEXT } else { pal::MUTED },
+            if selected { pal::text() } else { pal::muted() },
         );
         resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -1035,7 +1145,7 @@ fn side_picker(ui: &mut egui::Ui, side: &mut Side) {
         Align2::CENTER_CENTER,
         "Questo PC",
         FontId::proportional(15.0),
-        pal::TEXT,
+        pal::text(),
     );
 }
 
@@ -1056,7 +1166,7 @@ impl App {
             let (color, text) = if self.started {
                 phase_badge(status::get().phase)
             } else {
-                (pal::MUTED, "configurazione")
+                (pal::muted(), "configurazione")
             };
             badge(ui, color, text);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1069,12 +1179,15 @@ impl App {
                     ui.add_space(2.0);
                     glass::label(
                         ui,
-                        RichText::new("Ponte").size(23.0).color(pal::TEXT).strong(),
+                        RichText::new("Ponte")
+                            .size(23.0)
+                            .color(pal::text())
+                            .strong(),
                     );
                     glass::label(
                         ui,
                         RichText::new("Mouse, tastiera e appunti condivisi")
-                            .color(pal::MUTED)
+                            .color(pal::muted())
                             .size(13.0),
                     );
                 });
@@ -1109,7 +1222,7 @@ impl App {
                 "Benvenuto! Configuriamo Ponte"
             })
             .size(20.0)
-            .color(pal::TEXT)
+            .color(pal::text())
             .strong(),
         );
         hint(ui, "Serve un'installazione di Ponte su ognuno dei due PC.");
@@ -1199,8 +1312,8 @@ impl App {
 
         if let Some(err) = &self.error {
             ui.add_space(4.0);
-            glass::panel(ui, Some(pal::RED), |ui| {
-                glass::label(ui, RichText::new(err).color(pal::RED));
+            glass::panel(ui, Some(pal::red()), |ui| {
+                glass::label(ui, RichText::new(err).color(pal::red()));
             });
         }
 
@@ -1315,7 +1428,7 @@ impl App {
                 );
                 if self.scanning.is_some() {
                     ui.add(egui::Spinner::new());
-                    glass::label(ui, RichText::new("Ricerca…").color(pal::MUTED));
+                    glass::label(ui, RichText::new("Ricerca…").color(pal::muted()));
                 } else if glass::button(ui, "Cerca in rete").clicked() {
                     if interactive_preview() {
                         self.found = Some(preview_servers());
@@ -1367,7 +1480,7 @@ impl App {
                     ui.add(egui::Spinner::new());
                     glass::label(
                         ui,
-                        RichText::new("Abbinamento con il server…").color(pal::MUTED),
+                        RichText::new("Abbinamento con il server…").color(pal::muted()),
                     );
                 });
             } else if self.cfg.is_some() && self.form.secret.len() >= 16 {
@@ -1450,22 +1563,22 @@ impl App {
             let text = |ui: &mut egui::Ui| {
                 glass::label(
                     ui,
-                    RichText::new(title).size(22.0).color(pal::TEXT).strong(),
+                    RichText::new(title).size(22.0).color(pal::text()).strong(),
                 );
                 if !sub.is_empty() {
-                    glass::label(ui, RichText::new(sub).color(pal::MUTED));
+                    glass::label(ui, RichText::new(sub).color(pal::muted()));
                 }
                 if let Some(rtt) = st.rtt_us {
                     glass::label(
                         ui,
                         RichText::new(format!("Latenza di rete {:.2} ms", rtt as f64 / 1000.0))
-                            .color(pal::GREEN)
+                            .color(pal::green())
                             .size(13.0),
                     );
                 }
                 if st.phase == Phase::Error {
                     if let Some(h) = error_hint(&st.detail) {
-                        glass::label(ui, RichText::new(h).color(pal::AMBER));
+                        glass::label(ui, RichText::new(h).color(pal::amber()));
                     }
                     if glass::button(ui, "Riprova").clicked() && !self.preview {
                         restart();
@@ -1476,7 +1589,7 @@ impl App {
                 {
                     glass::label(ui,
                         RichText::new("Il server non riconosce questo PC: apri «Impostazioni» e inserisci di nuovo il codice di abbinamento.")
-                            .color(pal::AMBER),
+                            .color(pal::amber()),
                     );
                 }
             };
@@ -1565,7 +1678,7 @@ impl App {
                 .spacing(vec2(18.0, 10.0))
                 .show(ui, |ui| {
                     let k = |ui: &mut egui::Ui, t: &str| {
-                        glass::label(ui, RichText::new(t).color(pal::MUTED))
+                        glass::label(ui, RichText::new(t).color(pal::muted()))
                     };
                     k(ui, "Ruolo");
                     glass::label(
@@ -1596,7 +1709,7 @@ impl App {
                             Some(p) if p.to_string() != configured => glass::label(
                                 ui,
                                 RichText::new(format!("{p}  (la {configured} era occupata)"))
-                                    .color(pal::AMBER),
+                                    .color(pal::amber()),
                             ),
                             Some(p) => glass::label(ui, p.to_string()),
                             None => glass::label(ui, configured),
@@ -1668,13 +1781,24 @@ impl App {
                         self.set_autostart(on);
                     }
                     ui.end_row();
+                    #[cfg(target_os = "linux")]
+                    if self.glass == vetro::State::Available && self.glass_declined {
+                        k(ui, "Finestra di vetro");
+                        ui.vertical(|ui| {
+                            if glass::small_button(ui, "Installa l'estensione").clicked() {
+                                self.install_glass();
+                            }
+                            self.glass_failure(ui);
+                        });
+                        ui.end_row();
+                    }
                 });
         });
 
         ui.add_space(4.0);
         glass::collapse(ui, "Registro attività", 15.0, |ui| {
             Frame::new()
-                .fill(pal::WELL)
+                .fill(pal::well())
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
@@ -1685,13 +1809,16 @@ impl App {
                         .show(ui, |ui| {
                             let logs = status::logs();
                             if logs.is_empty() {
-                                glass::label(ui, RichText::new("Nessun evento.").color(pal::MUTED));
+                                glass::label(
+                                    ui,
+                                    RichText::new("Nessun evento.").color(pal::muted()),
+                                );
                             }
                             for (lvl, line) in logs {
                                 let c = match lvl {
-                                    log::Level::Error => pal::RED,
-                                    log::Level::Warn => pal::AMBER,
-                                    _ => pal::MUTED,
+                                    log::Level::Error => pal::red(),
+                                    log::Level::Warn => pal::amber(),
+                                    _ => pal::muted(),
                                 };
                                 glass::label(
                                     ui,
@@ -1757,7 +1884,7 @@ impl App {
         }
 
         section(ui, "Trasferisci file");
-        glass::panel(ui, (hovering && connected).then_some(pal::CYAN), |ui| {
+        glass::panel(ui, (hovering && connected).then_some(pal::cyan()), |ui| {
             if self.file_send.is_some() {
                 glass::label(ui, "Invio in corso…");
             } else if connected {
@@ -1804,10 +1931,10 @@ impl App {
             if let Some(result) = &self.file_result {
                 match result {
                     Ok(message) => {
-                        glass::label(ui, RichText::new(message).color(pal::GREEN));
+                        glass::label(ui, RichText::new(message).color(pal::green()));
                     }
                     Err(error) => {
-                        glass::label(ui, RichText::new(format!("{error:#}")).color(pal::AMBER));
+                        glass::label(ui, RichText::new(format!("{error:#}")).color(pal::amber()));
                     }
                 }
             }
@@ -1819,7 +1946,7 @@ impl App {
                         received.count,
                         received.minutes_left()
                     ))
-                    .color(pal::AMBER),
+                    .color(pal::amber()),
                 );
             }
         });
@@ -1845,15 +1972,15 @@ fn firewall_card(ui: &mut egui::Ui) {
         return;
     }
     let color = if matches!(st, Status::Failed(_)) {
-        pal::RED
+        pal::red()
     } else {
-        pal::AMBER
+        pal::amber()
     };
     glass::panel(ui, Some(color), |ui| {
         glass::label(
             ui,
             RichText::new("Il firewall potrebbe bloccare l'altro PC")
-                .color(pal::TEXT)
+                .color(pal::text())
                 .size(16.0)
                 .strong(),
         );
@@ -1870,7 +1997,7 @@ fn firewall_card(ui: &mut egui::Ui) {
                 ),
             );
         if let Status::Failed(msg) = &st {
-            glass::label(ui, RichText::new(msg).color(pal::RED));
+            glass::label(ui, RichText::new(msg).color(pal::red()));
         }
         if st == Status::Applying {
             ui.horizontal(|ui| {
@@ -1891,10 +2018,12 @@ fn update_banner(ui: &mut egui::Ui) {
     use crate::update::State;
     let state = crate::update::state();
     let (color, show) = match &state {
-        State::Available(_) | State::Downloading { .. } | State::Installing(_) => (pal::CYAN, true),
-        State::UpToDate | State::Checking => (pal::GREEN, true),
-        State::Failed(_) => (pal::RED, true),
-        State::Idle => (pal::MUTED, false),
+        State::Available(_) | State::Downloading { .. } | State::Installing(_) => {
+            (pal::cyan(), true)
+        }
+        State::UpToDate | State::Checking => (pal::green(), true),
+        State::Failed(_) => (pal::red(), true),
+        State::Idle => (pal::muted(), false),
     };
     if !show {
         return;
@@ -1904,7 +2033,7 @@ fn update_banner(ui: &mut egui::Ui) {
             glass::label(
                 ui,
                 RichText::new(format!("Nuova versione {} disponibile", rel.version))
-                    .color(pal::TEXT)
+                    .color(pal::text())
                     .size(16.0)
                     .strong(),
             );
@@ -1956,14 +2085,14 @@ fn update_banner(ui: &mut egui::Ui) {
                     "Hai già l'ultima versione ({}).",
                     crate::update::CURRENT
                 ))
-                .color(pal::GREEN),
+                .color(pal::green()),
             );
         }
         State::Failed(msg) => {
             glass::label(
                 ui,
                 RichText::new("Aggiornamento non riuscito")
-                    .color(pal::TEXT)
+                    .color(pal::text())
                     .strong(),
             );
             hint(ui, msg);
@@ -1993,8 +2122,8 @@ fn server_row(ui: &mut egui::Ui, f: &Found, selected: bool) -> bool {
         &p,
         pos2(rect.left() + 26.0, rect.center().y + 2.0),
         24.0,
-        pal::MUTED,
-        pal::BG,
+        pal::muted(),
+        pal::bg(),
     );
     let label_right = rect.right() - if selected { 96.0 } else { 14.0 };
     let label_painter = p.with_clip_rect(Rect::from_min_max(
@@ -2007,7 +2136,7 @@ fn server_row(ui: &mut egui::Ui, f: &Found, selected: bool) -> bool {
         Align2::LEFT_CENTER,
         &f.name,
         FontId::proportional(15.0),
-        pal::TEXT,
+        pal::text(),
     );
     glass::text(
         &label_painter,
@@ -2015,7 +2144,7 @@ fn server_row(ui: &mut egui::Ui, f: &Found, selected: bool) -> bool {
         Align2::LEFT_CENTER,
         &f.addr,
         FontId::monospace(12.5),
-        pal::MUTED,
+        pal::muted(),
     );
     if selected {
         glass::text(
@@ -2024,7 +2153,7 @@ fn server_row(ui: &mut egui::Ui, f: &Found, selected: bool) -> bool {
             Align2::RIGHT_CENTER,
             "selezionato",
             FontId::proportional(12.5),
-            pal::TEXT,
+            pal::text(),
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2059,7 +2188,7 @@ fn pairing_card(ui: &mut egui::Ui, preview: bool) {
             Align2::CENTER_CENTER,
             ch,
             FontId::monospace(32.0),
-            pal::TEXT,
+            pal::text(),
         );
         x += bw + gap;
     }
@@ -2077,12 +2206,12 @@ fn pairing_card(ui: &mut egui::Ui, preview: bool) {
 
 fn phase_badge(phase: Phase) -> (Color32, &'static str) {
     match phase {
-        Phase::Starting => (pal::MUTED, "avvio"),
-        Phase::Listening => (pal::AMBER, "in attesa"),
-        Phase::Connecting => (pal::AMBER, "connessione"),
-        Phase::Connected => (pal::GREEN, "collegato"),
-        Phase::Controlling => (pal::CYAN, "attivo"),
-        Phase::Error => (pal::RED, "errore"),
+        Phase::Starting => (pal::muted(), "avvio"),
+        Phase::Listening => (pal::amber(), "in attesa"),
+        Phase::Connecting => (pal::amber(), "connessione"),
+        Phase::Connected => (pal::green(), "collegato"),
+        Phase::Controlling => (pal::cyan(), "attivo"),
+        Phase::Error => (pal::red(), "errore"),
     }
 }
 

@@ -28,6 +28,8 @@ mod status;
 #[cfg(test)]
 mod tests_e2e;
 mod update;
+#[cfg(target_os = "linux")]
+mod vetro;
 
 use std::path::PathBuf;
 
