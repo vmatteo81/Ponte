@@ -43,7 +43,7 @@ fn window_backdrop(_cc: &eframe::CreationContext<'_>) -> liquid::Backdrop {
                     return liquid::Backdrop::Blurred;
                 }
             }
-            _ => log::info!("Sfondo acrilico DWM non disponibile: HWND assente"),
+            _ => log::info!("Sfondo acrilico non disponibile (HWND assente)"),
         }
     }
     #[cfg(target_os = "linux")]

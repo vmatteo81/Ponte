@@ -8,19 +8,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Result};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Power::{
     PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -52,33 +49,67 @@ use crate::keys::{self, CharKey, KeySet, Level, WinKey};
 use crate::protocol::Button;
 use crate::server::engine::{Engine, Input, Verdict};
 
-/// Attiva lo sfondo acrilico sulla finestra di Ponte.
+/// Sfoca il desktop dietro la finestra senza estendere la cornice nativa.
 pub fn enable_backdrop(hwnd: HWND) -> bool {
-    let set_attribute = |attribute: i32, value: i32| unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            attribute as u32,
-            std::ptr::from_ref(&value).cast(),
-            std::mem::size_of_val(&value) as u32,
-        )
-    };
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
-    // Imposta cornice e angoli solo sui sistemi che accettano lo sfondo acrilico.
-    let result = set_attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW);
-    if result < 0 {
-        log::info!("Sfondo acrilico DWM non disponibile (HRESULT {result:#010x})");
+    #[repr(C)]
+    struct AccentPolicy {
+        state: u32,
+        flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttributeData {
+        attribute: u32,
+        data: *mut c_void,
+        size: usize,
+    }
+
+    type SetWindowCompositionAttribute =
+        unsafe extern "system" fn(HWND, *const WindowCompositionAttributeData) -> BOOL;
+
+    let user32 = unsafe { GetModuleHandleW(windows_sys::w!("user32.dll")) };
+    let symbol = if user32.is_null() {
+        None
+    } else {
+        unsafe { GetProcAddress(user32, windows_sys::s!("SetWindowCompositionAttribute")) }
+    };
+    let Some(symbol) = symbol else {
+        log::info!("Sfondo acrilico non disponibile (SetWindowCompositionAttribute assente)");
+        return false;
+    };
+    // Il simbolo esportato da user32 usa la firma Win32 dichiarata sopra.
+    let set_composition: SetWindowCompositionAttribute = unsafe { std::mem::transmute(symbol) };
+
+    let mut policy = AccentPolicy {
+        state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+        flags: 0,
+        // AABBGGRR: l'acrilico richiede un alpha non nullo. Ponte disegna la tinta fumé.
+        gradient_color: 0x01000000,
+        animation_id: 0,
+    };
+    let data = WindowCompositionAttributeData {
+        attribute: WCA_ACCENT_POLICY,
+        data: std::ptr::from_mut(&mut policy).cast(),
+        size: std::mem::size_of::<AccentPolicy>(),
+    };
+    if unsafe { set_composition(hwnd, &data) } == 0 {
+        log::info!("Sfondo acrilico non disponibile (SetWindowCompositionAttribute fallita)");
         return false;
     }
 
-    let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
-    };
-    unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
-    set_attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, TRUE);
-    set_attribute(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+            std::mem::size_of_val(&DWMWCP_ROUND) as u32,
+        );
+    }
     true
 }
 

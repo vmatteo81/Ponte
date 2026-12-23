@@ -303,7 +303,8 @@ packaging/           .desktop, regola udev, servizio systemd utente, manifest Wi
 
 ## Finestra di vetro
 
-- **Windows 11** (22H2 o successivo): la finestra è trasparente e sfocata dal sistema.
+- **Windows 10/11**: quando è disponibile la sfocatura acrilica, Windows sfoca il desktop
+  dietro la finestra e Ponte disegna la tinta fumé. Altrimenti la finestra resta senza sfocatura.
 - **Ubuntu/GNOME 50**: al primo avvio la finestra è bianca e propone di installare una
   piccola estensione, già inclusa in Ponte, che sfoca il desktop solo dietro la sua finestra.
   Dopo l'installazione esci e rientra nella sessione: da lì in poi Ponte è trasparente. Con
