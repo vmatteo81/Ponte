@@ -31,6 +31,9 @@ pub struct Status {
     pub side: Option<crate::protocol::Side>,
     /// Porta TCP effettiva del server.
     pub listen_port: Option<u16>,
+    /// Programma in primo piano sul server Windows che impedisce la cattura dei tasti.
+    pub keys_blocked_by: Option<String>,
+    warned_keys_block: Option<String>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -41,6 +44,8 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     rtt_us: None,
     side: None,
     listen_port: None,
+    keys_blocked_by: None,
+    warned_keys_block: None,
 });
 static LOGS: Mutex<VecDeque<(log::Level, String)>> = Mutex::new(VecDeque::new());
 static REPAINT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -62,7 +67,62 @@ pub fn get() -> Status {
 }
 
 pub fn update(f: impl FnOnce(&mut Status)) {
-    f(&mut STATUS.lock().unwrap_or_else(|e| e.into_inner()));
+    update_if(|s| {
+        f(s);
+        true
+    });
+}
+
+#[cfg(windows)]
+pub fn keys_blocked_by(program: Option<String>) {
+    update_if(|s| {
+        if s.keys_blocked_by == program {
+            return false;
+        }
+        s.keys_blocked_by = program;
+        true
+    });
+}
+
+/// Mantiene l'avviso fino al cambio del programma bloccante, anche se il
+/// controllo torna al server. Un nuovo avviso parte solo durante il controllo remoto.
+fn keys_block_logs<'a>(
+    warned: Option<&'a str>,
+    blocked: Option<&'a str>,
+    phase: Phase,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if warned == blocked {
+        return (None, None);
+    }
+    let started = blocked.filter(|_| phase == Phase::Controlling);
+    (warned, started)
+}
+
+fn update_if(f: impl FnOnce(&mut Status) -> bool) {
+    let (ended, started) = {
+        let mut s = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        if !f(&mut s) {
+            return;
+        }
+        let (ended, started) = keys_block_logs(
+            s.warned_keys_block.as_deref(),
+            s.keys_blocked_by.as_deref(),
+            s.phase,
+        );
+        let (ended, started) = (ended.map(str::to_owned), started.map(str::to_owned));
+        if ended.is_some() || started.is_some() {
+            s.warned_keys_block.clone_from(&started);
+        }
+        (ended, started)
+    };
+    if let Some(program) = ended {
+        log::info!("«{program}» non blocca più la cattura dei tasti");
+    }
+    if let Some(program) = started {
+        log::warn!(
+            "«{program}» è in primo piano con privilegi più alti: Windows nasconde i tasti a Ponte"
+        );
+    }
     notify();
 }
 
@@ -131,5 +191,56 @@ pub fn init_logging(level: &str) {
     let max = inner.filter();
     if log::set_boxed_logger(Box::new(Tee { inner })).is_ok() {
         log::set_max_level(max);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avvisa_quando_il_blocco_inizia_durante_il_controllo() {
+        let program = Some("Taskmgr.exe");
+        assert_eq!(
+            keys_block_logs(None, program, Phase::Controlling),
+            (None, program)
+        );
+        assert_eq!(
+            keys_block_logs(program, program, Phase::Controlling),
+            (None, None)
+        );
+        assert_eq!(
+            keys_block_logs(program, None, Phase::Controlling),
+            (program, None)
+        );
+    }
+
+    #[test]
+    fn attende_il_passaggio_al_client_e_avvisa_una_volta() {
+        let program = Some("Taskmgr.exe");
+        assert_eq!(
+            keys_block_logs(None, program, Phase::Connected),
+            (None, None)
+        );
+        assert_eq!(
+            keys_block_logs(None, program, Phase::Controlling),
+            (None, program)
+        );
+        assert_eq!(
+            keys_block_logs(program, program, Phase::Connected),
+            (None, None)
+        );
+        assert_eq!(
+            keys_block_logs(program, None, Phase::Connected),
+            (program, None)
+        );
+    }
+
+    #[test]
+    fn il_cambio_di_programma_chiude_il_blocco_precedente() {
+        let old = Some("Taskmgr.exe");
+        let new = Some("cmd.exe");
+        assert_eq!(keys_block_logs(old, new, Phase::Controlling), (old, new));
+        assert_eq!(keys_block_logs(old, new, Phase::Connected), (old, None));
     }
 }

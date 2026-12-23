@@ -2,6 +2,7 @@
 //! di stato. Il motore (server/client) gira su thread separati nello stesso
 //! processo; la finestra legge lo stato da `status`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use crate::glass::{self, palette as pal};
 use crate::liquid;
 use crate::protocol::Side;
 use crate::status::{self, Phase};
+use crate::update::{self, State as UpdateState};
 #[cfg(target_os = "linux")]
 use crate::vetro;
 
@@ -167,6 +169,9 @@ struct App {
     logo: egui::TextureHandle,
     glass_program: Option<std::sync::Arc<liquid::Program>>,
     preview: bool,
+    dismissed_update: Option<String>,
+    dismissed_update_failure: Option<u64>,
+    seen_updates: HashSet<String>,
     form: Form,
     cfg: Option<Config>,
     started: bool,
@@ -235,6 +240,9 @@ impl App {
             logo,
             glass_program,
             preview,
+            dismissed_update: None,
+            dismissed_update_failure: None,
+            seen_updates: HashSet::new(),
             form: Form {
                 mode: Mode::Server,
                 side: Side::Right,
@@ -520,11 +528,13 @@ impl App {
         } else {
             Mode::Server
         };
+        let keys_blocked = std::env::var("PONTE_SCREENSHOT_KEYS_BLOCKED").as_deref() == Ok("1");
         let phase = match std::env::var("PONTE_SCREENSHOT_PHASE").as_deref() {
             Ok("listening") => Some(Phase::Listening),
             Ok("connected") => Some(Phase::Connected),
             Ok("controlling") => Some(Phase::Controlling),
             Ok("error") => Some(Phase::Error),
+            _ if keys_blocked && mode == Mode::Server => Some(Phase::Connected),
             _ => None,
         };
         if let Some(phase) = phase {
@@ -543,6 +553,9 @@ impl App {
                 update: Default::default(),
             };
             self.show_preview_status(cfg, phase);
+            if keys_blocked && mode == Mode::Server {
+                status::update(|s| s.keys_blocked_by = Some("Taskmgr.exe".into()));
+            }
         } else {
             self.form.mode = mode;
             if mode == Mode::Client {
@@ -615,6 +628,22 @@ impl eframe::App for App {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.preview {
+            return;
+        }
+        // Eframe chiama la logica anche quando la finestra non viene disegnata.
+        if let UpdateState::Available(release) = update::state() {
+            if self.seen_updates.insert(release.version)
+                && ctx.input(|i| i.viewport().minimized == Some(true) || !i.raw.focused)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if let Some(rx) = &self.scanning {
             if let Ok(found) = rx.try_recv() {
@@ -668,6 +697,13 @@ impl App {
             self.glass = glass_state();
             glass::set_backdrop(ui.ctx(), linux_backdrop(self.glass));
         }
+        let (update, failure_id) = if self.preview {
+            (preview_update(), 0)
+        } else {
+            update::state_with_failure_id()
+        };
+        self.update_modal(ui.ctx(), &update, failure_id);
+
         let viewport = ui.ctx().viewport_rect();
         let maximized = ui.input(|i| i.viewport().maximized == Some(true));
         glass::window(ui, viewport, maximized);
@@ -695,14 +731,11 @@ impl App {
                     }
                 }
                 area.show(ui, |ui| {
-                    if !self.preview {
-                        update_banner(ui);
-                    }
                     #[cfg(target_os = "linux")]
                     self.glass_banner(ui);
                     match self.view {
                         View::Setup => self.setup_view(ui),
-                        View::Status => self.status_view(ui),
+                        View::Status => self.status_view(ui, &update),
                     }
                     ui.add_space(14.0);
                 });
@@ -1506,7 +1539,7 @@ impl App {
         });
     }
 
-    fn status_view(&mut self, ui: &mut egui::Ui) {
+    fn status_view(&mut self, ui: &mut egui::Ui, update: &UpdateState) {
         let st = status::get();
         let Some(cfg) = self.cfg.clone() else { return };
         let server = cfg.mode == Mode::Server;
@@ -1633,6 +1666,19 @@ impl App {
                     bounds.min,
                     vec2(bounds.width(), row_height),
                 ));
+            }
+            if let Some(program) = st
+                .keys_blocked_by
+                .as_deref()
+                .filter(|_| server && matches!(st.phase, Phase::Connected | Phase::Controlling))
+            {
+                glass::label(
+                    ui,
+                    RichText::new(format!(
+                        "«{program}» è aperto come amministratore e Windows nasconde i tasti a Ponte. Finché è in primo piano la tastiera non arriva all'altro PC: clicca un'altra finestra."
+                    ))
+                    .color(pal::amber()),
+                );
             }
         });
 
@@ -1845,12 +1891,7 @@ impl App {
             "Chiudendo la finestra la condivisione si ferma: riducila a icona per lasciarla attiva.",
         );
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            hint(ui, format!("Ponte {}", crate::update::CURRENT));
-            if glass::small_button(ui, "Controlla aggiornamenti").clicked() && !self.preview {
-                crate::update::check(true);
-            }
-        });
+        self.update_footer(ui, update);
     }
 
     fn files_card(&mut self, ui: &mut egui::Ui, peer_connected: bool) {
@@ -2013,96 +2054,187 @@ fn firewall_card(ui: &mut egui::Ui) {
     ui.add_space(8.0);
 }
 
-/// Riquadro in alto con lo stato degli aggiornamenti.
-fn update_banner(ui: &mut egui::Ui) {
-    use crate::update::State;
-    let state = crate::update::state();
-    let (color, show) = match &state {
-        State::Available(_) | State::Downloading { .. } | State::Installing(_) => {
-            (pal::cyan(), true)
-        }
-        State::UpToDate | State::Checking => (pal::green(), true),
-        State::Failed(_) => (pal::red(), true),
-        State::Idle => (pal::muted(), false),
-    };
-    if !show {
-        return;
-    }
-    glass::panel(ui, Some(color), |ui| match state {
-        State::Available(rel) => {
-            glass::label(
-                ui,
-                RichText::new(format!("Nuova versione {} disponibile", rel.version))
-                    .color(pal::text())
-                    .size(16.0)
-                    .strong(),
-            );
-            hint(
-                ui,
-                format!(
-                    "Hai la {}. L'aggiornamento si installa e riavvia Ponte da solo.",
-                    crate::update::CURRENT
-                ),
-            );
-            // Il pulsante primario occupa tutta la riga: il link va sotto.
-            if glass::action(ui, "Aggiorna ora", true, true, false).clicked() {
-                crate::update::install(rel.clone());
-            }
-            glass::hyperlink(ui, "Novità", &rel.page);
-        }
-        State::Downloading {
+fn preview_update() -> UpdateState {
+    let version = "99.0.0".to_owned();
+    match std::env::var("PONTE_SCREENSHOT_UPDATE").as_deref() {
+        Ok("available") => UpdateState::Available(update::Release {
             version,
-            done,
-            total,
-        } => {
-            glass::label(ui, format!("Scaricamento della versione {version}…"));
-            let frac = if total > 0 {
-                done as f32 / total as f32
-            } else {
-                0.0
-            };
-            glass::progress(ui, frac);
-        }
-        State::Installing(version) => {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
-                glass::label(ui, format!("Installazione della versione {version}…"));
-            });
-            if cfg!(target_os = "linux") {
-                hint(ui, "Inserisci la password nella finestra di sistema per completare l'installazione.");
+            page: "https://github.com/vmatteo81/Ponte/releases".into(),
+            asset_name: String::new(),
+            asset_url: String::new(),
+            sums_url: String::new(),
+        }),
+        Ok("downloading") => UpdateState::Downloading {
+            version,
+            done: 42,
+            total: 100,
+        },
+        Ok("installing") => UpdateState::Installing(version),
+        Ok("failed") => UpdateState::Failed("Impossibile scaricare l'aggiornamento.".into()),
+        Ok("uptodate") => UpdateState::UpToDate,
+        Ok("checking") => UpdateState::Checking,
+        _ => UpdateState::Idle,
+    }
+}
+
+fn update_modal_visible(
+    state: &UpdateState,
+    dismissed_version: Option<&str>,
+    dismissed_failure: Option<u64>,
+    failure_id: u64,
+) -> bool {
+    match state {
+        UpdateState::Available(release) => dismissed_version != Some(release.version.as_str()),
+        UpdateState::Downloading { .. } | UpdateState::Installing(_) => true,
+        UpdateState::Failed(_) => dismissed_failure != Some(failure_id),
+        UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate => false,
+    }
+}
+
+impl App {
+    fn update_footer(&mut self, ui: &mut egui::Ui, state: &UpdateState) {
+        ui.horizontal(|ui| {
+            hint(ui, format!("Ponte {}", update::CURRENT));
+            if glass::small_button(ui, "Controlla aggiornamenti").clicked() && !self.preview {
+                update::check(true);
             }
-        }
-        State::Checking => {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
-                glass::label(ui, "Controllo aggiornamenti…");
-            });
-        }
-        State::UpToDate => {
-            glass::label(
-                ui,
-                RichText::new(format!(
-                    "Hai già l'ultima versione ({}).",
-                    crate::update::CURRENT
-                ))
-                .color(pal::green()),
-            );
-        }
-        State::Failed(msg) => {
-            glass::label(
-                ui,
-                RichText::new("Aggiornamento non riuscito")
-                    .color(pal::text())
-                    .strong(),
-            );
-            hint(ui, msg);
-            if glass::small_button(ui, "Riprova").clicked() {
-                crate::update::check(true);
+            match state {
+                UpdateState::Checking => {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    hint(ui, "Controllo in corso…");
+                }
+                UpdateState::UpToDate => {
+                    glass::label(
+                        ui,
+                        RichText::new("Hai già l'ultima versione")
+                            .size(13.0)
+                            .color(pal::green()),
+                    );
+                }
+                UpdateState::Available(release)
+                    if self.dismissed_update.as_deref() == Some(release.version.as_str())
+                        && glass::small_button(
+                            ui,
+                            &format!("Aggiorna alla {}", release.version),
+                        )
+                        .clicked() =>
+                {
+                    self.dismissed_update = None;
+                    ui.ctx().request_repaint();
+                }
+                _ => {}
             }
+        });
+    }
+
+    fn update_modal(&mut self, ctx: &egui::Context, state: &UpdateState, failure_id: u64) {
+        if !update_modal_visible(
+            state,
+            self.dismissed_update.as_deref(),
+            self.dismissed_update_failure,
+            failure_id,
+        ) {
+            return;
         }
-        State::Idle => {}
-    });
-    ui.add_space(8.0);
+
+        let modal = egui::Modal::new(egui::Id::unique("aggiornamento"))
+            .frame(glass::modal_frame())
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                let title = match state {
+                    UpdateState::Available(_) => "Aggiornamento disponibile",
+                    UpdateState::Failed(_) => "Aggiornamento non riuscito",
+                    _ => "Aggiornamento in corso",
+                };
+                glass::label(
+                    ui,
+                    RichText::new(title).size(20.0).strong().color(pal::text()),
+                );
+
+                match state {
+                    UpdateState::Available(release) => {
+                        glass::label(
+                            ui,
+                            format!(
+                                "Hai la {}, è uscita la {}",
+                                update::CURRENT,
+                                release.version
+                            ),
+                        );
+                        hint(
+                            ui,
+                            "Ponte installa l'aggiornamento e si riavvia da solo. \
+                             La condivisione si ferma per qualche secondo.",
+                        );
+                        if glass::action(ui, "Aggiorna ora", true, true, false).clicked()
+                            && !self.preview
+                        {
+                            update::install(release.clone());
+                        }
+                        ui.horizontal(|ui| {
+                            if glass::small_button(ui, "Più tardi").clicked() {
+                                ui.close();
+                            }
+                            glass::hyperlink(ui, "Novità", &release.page);
+                        });
+                    }
+                    UpdateState::Downloading {
+                        version,
+                        done,
+                        total,
+                    } => {
+                        glass::label(ui, format!("Scaricamento della versione {version}…"));
+                        let progress = if *total > 0 {
+                            *done as f32 / *total as f32
+                        } else {
+                            0.0
+                        };
+                        glass::progress(ui, progress);
+                    }
+                    UpdateState::Installing(version) => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new());
+                            glass::label(ui, format!("Installazione della versione {version}…"));
+                        });
+                        if cfg!(target_os = "linux") {
+                            hint(
+                                ui,
+                                "Inserisci la password nella finestra di sistema \
+                                 per completare l'installazione.",
+                            );
+                        }
+                    }
+                    UpdateState::Failed(message) => {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                glass::label(ui, RichText::new(message).color(pal::red()));
+                            });
+                        if glass::action(ui, "Riprova", true, true, false).clicked()
+                            && !self.preview
+                        {
+                            update::check(true);
+                        }
+                        if glass::small_button(ui, "Chiudi").clicked() {
+                            ui.close();
+                        }
+                    }
+                    _ => {}
+                }
+            });
+
+        match state {
+            UpdateState::Available(release) if modal.should_close() => {
+                self.dismissed_update = Some(release.version.clone());
+                ctx.request_repaint();
+            }
+            UpdateState::Failed(_) if modal.should_close() => {
+                self.dismissed_update_failure = Some(failure_id);
+                ctx.request_repaint();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Riga cliccabile di un server trovato in rete: nome e IP.
@@ -2228,5 +2360,52 @@ fn error_hint(detail: &str) -> Option<&'static str> {
         Some("La porta è già usata: forse Ponte è già aperto in un'altra finestra o come servizio (systemctl --user stop ponte).")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn available(version: &str) -> UpdateState {
+        UpdateState::Available(update::Release {
+            version: version.into(),
+            page: String::new(),
+            asset_name: String::new(),
+            asset_url: String::new(),
+            sums_url: String::new(),
+        })
+    }
+
+    #[test]
+    fn update_modal_respects_dismissed_version() {
+        let version = "1.2.3";
+        let state = available(version);
+        assert!(update_modal_visible(&state, None, None, 0));
+        assert!(!update_modal_visible(&state, Some(version), None, 0));
+        assert!(update_modal_visible(
+            &available("1.2.4"),
+            Some(version),
+            None,
+            0,
+        ));
+        assert!(update_modal_visible(
+            &UpdateState::Downloading {
+                version: version.into(),
+                done: 0,
+                total: 100
+            },
+            Some(version),
+            None,
+            0,
+        ));
+    }
+
+    #[test]
+    fn update_modal_shows_new_failure_after_dismissal() {
+        let state = UpdateState::Failed("Errore di rete".into());
+        let dismissed = Some(1);
+        assert!(!update_modal_visible(&state, None, dismissed, 1));
+        assert!(update_modal_visible(&state, None, dismissed, 2));
     }
 }

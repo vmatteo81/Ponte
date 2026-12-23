@@ -3,20 +3,32 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Result};
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, BOOL, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    SECURITY_MAX_SID_SIZE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Power::{
     PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -35,13 +47,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowThreadProcessId, PostThreadMessageW, SetCursorPos,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, DEVICE_NOTIFY_CALLBACK,
-    EVENT_SYSTEM_DESKTOPSWITCH, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
-    WM_XBUTTONUP,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use super::{Injector, Rect, ServerPlatform};
@@ -397,8 +409,113 @@ unsafe extern "system" fn desktop_switch_proc(
     }
 }
 
+enum Integrity {
+    Level(u32),
+    AccessDenied,
+    Unknown,
+}
+
+fn process_integrity(process: HANDLE) -> Integrity {
+    #[repr(C)]
+    struct IntegrityLabel {
+        label: TOKEN_MANDATORY_LABEL,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return if GetLastError() == ERROR_ACCESS_DENIED {
+                Integrity::AccessDenied
+            } else {
+                Integrity::Unknown
+            };
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        // Il SID segue l'etichetta e va letto prima che il buffer esca dallo scope.
+        let mut buffer = MaybeUninit::<IntegrityLabel>::uninit();
+        let mut size = 0;
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of::<IntegrityLabel>() as u32,
+            &mut size,
+        ) == 0
+        {
+            return Integrity::Unknown;
+        }
+        let sid = (*buffer.as_ptr()).label.Label.Sid;
+        let Some(last) = (*GetSidSubAuthorityCount(sid)).checked_sub(1) else {
+            return Integrity::Unknown;
+        };
+        Integrity::Level(*GetSidSubAuthority(sid, u32::from(last)))
+    }
+}
+
+fn process_exe(process: HANDLE) -> Option<String> {
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    Some(Path::new(&path).file_name()?.to_string_lossy().into_owned())
+}
+
+/// Nome dell'eseguibile in primo piano se Windows può nasconderci i suoi tasti.
+fn foreground_keys_blocked_by() -> Option<String> {
+    static OWN_INTEGRITY: OnceLock<Integrity> = OnceLock::new();
+    const UNKNOWN_EXE: &str = "programma in primo piano";
+
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    if unsafe { GetWindowThreadProcessId(window, &mut pid) } == 0 || pid == 0 {
+        return None;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return (unsafe { GetLastError() } == ERROR_ACCESS_DENIED).then(|| UNKNOWN_EXE.to_owned());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let process = process.as_raw_handle();
+    match process_integrity(process) {
+        Integrity::AccessDenied => Some(process_exe(process).unwrap_or_else(|| UNKNOWN_EXE.into())),
+        Integrity::Level(level)
+            if matches!(
+                OWN_INTEGRITY.get_or_init(|| process_integrity(unsafe { GetCurrentProcess() })),
+                Integrity::Level(own_level) if level > *own_level
+            ) =>
+        {
+            process_exe(process)
+        }
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn foreground_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // Il callback può rientrare durante una chiamata a Windows. Il ciclo dei
+    // messaggi esegue il controllo dopo il ritorno dal callback.
+    PostThreadMessageW(GetCurrentThreadId(), WM_PONTE_FOREGROUND, 0, 0);
+}
+
 /// Messaggio al thread degli hook: il PC si è risvegliato.
 const WM_PONTE_RESUMED: u32 = WM_APP + 1;
+const WM_PONTE_FOREGROUND: u32 = WM_APP + 2;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn install_hooks() -> Option<(HHOOK, HHOOK)> {
@@ -486,10 +603,29 @@ pub fn start_capture(slot: Slot) -> Result<Arc<dyn ServerPlatform>> {
             if desktop_hook.is_null() {
                 log::warn!("notifiche di cambio desktop non disponibili (SetWinEventHook fallita)");
             }
+            let foreground_hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(foreground_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if foreground_hook.is_null() {
+                log::warn!(
+                    "notifiche di cambio finestra non disponibili (SetWinEventHook fallita)"
+                );
+            }
+            crate::status::keys_blocked_by(foreground_keys_blocked_by());
             HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
             let _ = tx.send(Ok(()));
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.hwnd.is_null() && msg.message == WM_PONTE_FOREGROUND {
+                    crate::status::keys_blocked_by(foreground_keys_blocked_by());
+                    continue;
+                }
                 if msg.hwnd.is_null() && msg.message == WM_PONTE_RESUMED {
                     // Windows può aver tolto gli hook durante la sospensione
                     // senza avvisare: si reinstallano, e i tasti "premuti"
@@ -508,6 +644,9 @@ pub fn start_capture(slot: Slot) -> Result<Arc<dyn ServerPlatform>> {
             }
             if !desktop_hook.is_null() {
                 UnhookWinEvent(desktop_hook);
+            }
+            if !foreground_hook.is_null() {
+                UnhookWinEvent(foreground_hook);
             }
         })?;
     match rx.recv() {

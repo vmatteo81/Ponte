@@ -226,6 +226,11 @@ Log dettagliati: `ponte -v` (debug) o `ponte -vv` (trace, include la latenza di 
   destro, centrale), clic fisico e scorrimento a due dita. Le gesture avanzate restano locali.
 - Combinazioni intercettate dal sistema (`Ctrl+Alt+Canc` su Windows) non vengono inoltrate.
 
+**Sul server Windows il mouse funziona ma la tastiera si ferma.** Controlla l'avviso nella
+scheda di stato di Ponte. Una finestra in primo piano con privilegi più alti, come Gestione
+attività o un terminale aperto come amministratore, può impedire a Ponte di ricevere i tasti.
+Clicca una finestra aperta normalmente sul server per riprendere a scrivere sull'altro PC.
+
 ## Come funziona
 
 ```

@@ -1,6 +1,6 @@
 [package]
 name = "ponte"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 rust-version = "1.88"
 description = "Ponte: condivide mouse, tastiera e appunti tra PC Linux e Windows con latenza minima"
@@ -43,6 +43,7 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Security",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",

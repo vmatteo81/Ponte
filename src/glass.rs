@@ -322,6 +322,28 @@ fn card_surface() -> Surface {
     surface
 }
 
+/// Superficie opaca per mantenere leggibile il testo sopra il resto della finestra.
+pub fn modal_frame() -> Frame {
+    Frame::new()
+        .inner_margin(Margin::same(20))
+        .corner_radius(CARD_RADIUS as u8)
+        .fill(pal::well().lerp_to_gamma(pal::cyan(), 0.035))
+        .stroke(Stroke::new(
+            1.0,
+            if pal::is_light() {
+                pal::border()
+            } else {
+                veil(82)
+            },
+        ))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        })
+}
+
 pub fn panel<R>(ui: &mut Ui, tint: Option<Color32>, add: impl FnOnce(&mut Ui) -> R) -> R {
     let painter = ui.painter().clone();
     let background = painter.add(Shape::Noop);

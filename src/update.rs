@@ -44,7 +44,15 @@ pub enum State {
     Failed(String),
 }
 
-static STATE: Mutex<State> = Mutex::new(State::Idle);
+struct UpdateState {
+    current: State,
+    failure_id: u64,
+}
+
+static STATE: Mutex<UpdateState> = Mutex::new(UpdateState {
+    current: State::Idle,
+    failure_id: 0,
+});
 static STATE_CHANGED: Condvar = Condvar::new();
 struct ServerAnnouncement {
     latest: Option<(u64, u64, u64)>,
@@ -57,12 +65,28 @@ static ANNOUNCED: Mutex<ServerAnnouncement> = Mutex::new(ServerAnnouncement {
 });
 
 pub fn state() -> State {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current
+        .clone()
+}
+
+/// Identifica ogni errore anche se la GUI non vede gli stati intermedi.
+pub fn state_with_failure_id() -> (State, u64) {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    (state.current.clone(), state.failure_id)
 }
 
 fn set(s: State) {
     let finished = !busy(&s);
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(s, State::Failed(_)) {
+            state.failure_id += 1;
+        }
+        state.current = s;
+    }
     if finished {
         STATE_CHANGED.notify_all();
     }
@@ -80,12 +104,12 @@ fn begin(next: State, wait: bool) -> bool {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if wait {
         state = STATE_CHANGED
-            .wait_while(state, |value| busy(value))
+            .wait_while(state, |value| busy(&value.current))
             .unwrap_or_else(|e| e.into_inner());
-    } else if busy(&state) {
+    } else if busy(&state.current) {
         return false;
     }
-    *state = next;
+    state.current = next;
     drop(state);
     crate::status::update(|_| {});
     true
@@ -270,7 +294,14 @@ fn check_server_release(version: &str, install: bool) {
         return;
     }
     match fetch_release(Some(version)) {
-        Ok(Some(release)) => install_and_restart(release),
+        Ok(Some(release)) => {
+            set(State::Downloading {
+                version: release.version.clone(),
+                done: 0,
+                total: 0,
+            });
+            install_and_restart(release);
+        }
         Ok(None) => set(State::Failed(format!(
             "versione {version} del server non disponibile come release stabile"
         ))),
