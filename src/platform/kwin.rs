@@ -1,6 +1,7 @@
 //! Posizione del cursore su KDE Plasma Wayland.
 //! Wayland non la rivela ai programmi, ma uno script dentro KWin la conosce:
 //! Ponte lo carica via D-Bus e ne riceve le segnalazioni ai bordi del desktop.
+//! Il server ne usa il cursore, il client la disposizione degli schermi.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,7 +77,7 @@ impl Receiver {
         };
         set(Some(report));
         if !ANNOUNCED.swap(true, Ordering::Relaxed) {
-            log::info!("KDE Wayland: passaggio dal bordo attivo");
+            log::info!("KDE Wayland: cursore e schermi letti da KWin");
         }
     }
 }
@@ -91,12 +92,12 @@ pub fn start() {
                 if let Err(e) = run() {
                     set(None);
                     log::warn!(
-                        "KDE Wayland: passaggio dal bordo non disponibile, usa la hotkey: {e:#}"
+                        "KDE Wayland: cursore e schermi non leggibili, per passare usa la hotkey: {e:#}"
                     );
                 }
             });
         if let Err(e) = spawned {
-            log::warn!("KDE Wayland: passaggio dal bordo non disponibile: {e}");
+            log::warn!("KDE Wayland: cursore e schermi non leggibili: {e}");
         }
     });
 }

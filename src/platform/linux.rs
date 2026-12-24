@@ -589,12 +589,17 @@ pub struct UinputInjector {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
     screen: Rect,
+    /// Dimensioni forzate dall'utente: non si seguono gli schermi di KWin.
+    fixed: bool,
     wheel_acc: (i32, i32),
     keymap: xkb::Shared,
 }
 
 impl UinputInjector {
     pub fn new(screen_override: Option<[u32; 2]>) -> Result<Self> {
+        if screen_override.is_none() && kwin::is_session() {
+            kwin::start();
+        }
         let (w, h) = screen_override
             .map(|[w, h]| (w as i32, h as i32))
             .or_else(detect_screen)
@@ -650,9 +655,15 @@ impl UinputInjector {
             keyboard,
             pointer,
             screen: Rect { x: 0, y: 0, w, h },
+            fixed: screen_override.is_some(),
             wheel_acc: (0, 0),
             keymap: xkb::Shared::start(),
         })
+    }
+
+    /// Desktop attuale secondo KWin: cambia quando si collegano gli schermi.
+    fn desktop(&self) -> Option<Rect> {
+        kwin::last().map(|r| r.bounds).filter(|_| !self.fixed)
     }
 
     fn emit_ptr(&mut self, evs: &[InputEvent]) {
@@ -662,9 +673,19 @@ impl UinputInjector {
     }
 }
 
+/// Coordinata del desktop KWin → valore dell'asse assoluto. KWin moltiplica
+/// per la dimensione del desktop senza sommarne l'origine: se gli schermi non
+/// partono da 0 il valore giusto supera il massimo dell'asse, e va bene così
+/// (né il kernel né libinput lo tagliano).
+fn to_device(pos: i32, desktop: i32, axis: i32) -> i32 {
+    let (pos, desktop, axis) = (i64::from(pos), i64::from(desktop), i64::from(axis));
+    // Per eccesso: tornando indietro non si finisce sul pixel precedente.
+    (pos * axis + desktop - 1).div_euclid(desktop) as i32
+}
+
 impl Injector for UinputInjector {
     fn screen(&self) -> Rect {
-        self.screen
+        self.desktop().unwrap_or(self.screen)
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
@@ -672,6 +693,13 @@ impl Injector for UinputInjector {
     }
 
     fn move_to(&mut self, x: i32, y: i32) {
+        let (x, y) = match self.desktop() {
+            Some(d) => (
+                to_device(x, d.w, self.screen.w),
+                to_device(y, d.h, self.screen.h),
+            ),
+            None => (x, y),
+        };
         self.emit_ptr(&[
             InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_X.0, x),
             InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_Y.0, y),
@@ -760,5 +788,39 @@ pub fn list_devices() {
             kind,
             dev.name().unwrap_or("?")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_device;
+
+    /// Quello che fa KWin con il valore dell'asse.
+    fn kwin(value: i32, desktop: i32, axis: i32) -> i32 {
+        (f64::from(value) * f64::from(desktop) / f64::from(axis)).floor() as i32
+    }
+
+    #[test]
+    fn single_screen_at_origin_is_unchanged() {
+        for x in [0, 1, 960, 1919] {
+            assert_eq!(to_device(x, 1920, 1920), x);
+        }
+    }
+
+    #[test]
+    fn screen_away_from_origin_goes_past_the_axis() {
+        // Solo l'HDMI acceso, rimasto a x = 1920: il centro è 2880.
+        assert_eq!(to_device(2880, 1920, 1920), 2880);
+        assert_eq!(to_device(-960, 1920, 1920), -960);
+    }
+
+    #[test]
+    fn desktop_resized_after_start_lands_on_the_right_spot() {
+        for (desktop, axis) in [(3840, 1920), (1920, 3840), (2560, 1920)] {
+            for x in [0, 700, 1919] {
+                let got = kwin(to_device(x, desktop, axis), desktop, axis);
+                assert!((0..=desktop / axis + 1).contains(&(got - x)), "{x} → {got}");
+            }
+        }
     }
 }
