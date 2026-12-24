@@ -90,8 +90,21 @@ pub fn available() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn is_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// Su Wayland la posizione del cursore è nota solo con KDE (script KWin).
+fn edge_switch_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !is_wayland() || crate::platform::kwin::is_session()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 pub fn run(path: PathBuf, minimized: bool) -> anyhow::Result<()> {
@@ -1402,8 +1415,8 @@ impl App {
                     side_name(self.form.side)
                 ),
             );
-            if is_wayland() {
-                hint(ui, "Su Wayland il passaggio verso il client si fa con il tasto rapido; il ritorno dal bordo funziona sempre.");
+            if !edge_switch_supported() {
+                hint(ui, "Su questo desktop Wayland il passaggio verso il client si fa con il tasto rapido; il ritorno dal bordo funziona sempre.");
             }
             hint(
                 ui,
@@ -1560,7 +1573,7 @@ impl App {
             (Phase::Connecting, _) => ("Collegamento al server…".into(), st.detail.clone()),
             (Phase::Connected, true) => (
                 format!("Collegato a «{peer}»"),
-                if cfg.server.edge_switch && !is_wayland() {
+                if cfg.server.edge_switch && edge_switch_supported() {
                     format!(
                         "Porta il mouse oltre il bordo {} oppure premi {hotkey}.",
                         side_name(cfg.server.client_side)

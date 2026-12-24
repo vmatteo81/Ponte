@@ -5,6 +5,8 @@ use crate::keys::{CharKey, Level};
 use crate::protocol::Button;
 
 #[cfg(target_os = "linux")]
+pub mod kwin;
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(windows)]
 pub mod windows;

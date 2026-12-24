@@ -215,9 +215,10 @@ Log dettagliati: `ponte -v` (debug) o `ponte -vv` (trace, include la latenza di 
 
 ## Limiti noti
 
-- **Server su Wayland**: Wayland non permette a un programma di sapere dove si trova il cursore,
-  quindi per **andare** sul client si usa la **hotkey**. Il **ritorno** passando dal bordo funziona
-  sempre. Con un server X11 o Windows funziona anche il passaggio dal bordo.
+- **Server su Wayland**: Wayland non permette a un programma di sapere dove si trova il cursore.
+  Su **KDE Plasma 6** Ponte lo chiede a KWin con un piccolo script caricato all'avvio, quindi il
+  passaggio dal bordo funziona. Su **GNOME e altri desktop** Wayland per **andare** sul client si usa
+  la **hotkey**; il **ritorno** passando dal bordo funziona sempre.
 - **Client Windows**: Windows non permette a un programma normale di comandare finestre avviate
   come amministratore (UAC). Se serve, avvia `ponte.exe` come amministratore.
 - Sul client Linux il puntatore virtuale è assoluto: copre tutto il desktop. Con più monitor

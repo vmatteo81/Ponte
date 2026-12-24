@@ -1,6 +1,7 @@
 //! Linux: lettura diretta da evdev (/dev/input) e iniezione tramite uinput.
 //! Funziona sotto X11 e Wayland perché lavora sotto il compositor.
-//! Su X11 si usa in più XQueryPointer per il passaggio al bordo.
+//! Per il passaggio al bordo si usa in più XQueryPointer su X11 e uno script
+//! KWin su KDE Wayland (vedi `kwin`).
 
 use std::collections::HashSet;
 use std::os::fd::{AsRawFd, RawFd};
@@ -16,7 +17,7 @@ use evdev::{
     RelativeAxisType, UinputAbsSetup,
 };
 
-use super::xkb;
+use super::{kwin, xkb};
 use super::{Injector, Rect, ServerPlatform};
 use crate::keys::{CharKey, Level};
 use crate::protocol::Button;
@@ -208,11 +209,16 @@ impl LinuxPlatform {
 
 impl ServerPlatform for LinuxPlatform {
     fn bounds(&self) -> Rect {
-        self.bounds
+        // KWin usa coordinate logiche, diverse da quelle XWayland con lo scaling.
+        // Senza script caricato `last` è sempre None.
+        kwin::last().map_or(self.bounds, |r| r.bounds)
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
-        self.x11.as_ref()?.lock().ok()?.pointer()
+        match &self.x11 {
+            Some(x11) => x11.lock().ok()?.pointer(),
+            None => kwin::last().map(|r| r.pos),
+        }
     }
 
     fn warp(&self, x: i32, y: i32) {
@@ -266,7 +272,9 @@ pub fn start_capture(slot: Slot) -> Result<Arc<dyn ServerPlatform>> {
         .map(|x| x.size)
         .or_else(detect_screen)
         .unwrap_or((1920, 1080));
-    if x11.is_none() {
+    if x11.is_none() && kwin::is_session() {
+        kwin::start();
+    } else if x11.is_none() {
         log::warn!(
             "sessione Wayland: posizione del cursore non accessibile, passa al client con la hotkey \
              (il ritorno dal bordo del client funziona comunque)"
