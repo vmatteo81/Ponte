@@ -22,7 +22,7 @@ pub enum Backdrop {
     #[default]
     Plain,
     Blurred,
-    /// Linux senza estensione: finestra bianca e opaca, tema chiaro.
+    /// Linux senza sfocatura: finestra bianca e opaca, tema chiaro.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     White,
 }

@@ -315,6 +315,8 @@ packaging/           .desktop, regola udev, servizio systemd utente, manifest Wi
   piccola estensione, già inclusa in Ponte, che sfoca il desktop solo dietro la sua finestra.
   Dopo l'installazione esci e rientra nella sessione: da lì in poi Ponte è trasparente. Con
   **Non ora** resta bianca; l'estensione si può installare più tardi dai **Dettagli**.
+- **KDE Plasma**: la sfocatura è già di KWin, non serve installare nulla. Se disattivi l'effetto
+  **Sfocatura** nelle impostazioni di sistema, la finestra torna bianca.
 - **Altri desktop Linux**: la finestra resta bianca.
 
 Per togliere l'estensione: `gnome-extensions uninstall ponte-vetro@ponte.local`.

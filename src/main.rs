@@ -15,6 +15,8 @@ mod firewall;
 mod glass;
 mod gui;
 mod instance;
+#[cfg(target_os = "linux")]
+mod kde_blur;
 // Tabelle Windows usate solo dalla build Windows (testate ovunque).
 #[cfg_attr(not(windows), allow(dead_code))]
 mod keys;

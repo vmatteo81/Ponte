@@ -54,6 +54,22 @@ fn window_backdrop(_cc: &eframe::CreationContext<'_>) -> liquid::Backdrop {
     liquid::Backdrop::Plain
 }
 
+/// Sfocatura di KWin per la finestra di Ponte, se è una finestra X11.
+#[cfg(target_os = "linux")]
+fn kde_blur(cc: &eframe::CreationContext<'_>) -> Option<crate::kde_blur::KdeBlur> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if preview_enabled() && std::env::var_os("PONTE_SCREENSHOT_GLASS").is_some() {
+        return None;
+    }
+    let window = match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok()?,
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => return None,
+    };
+    crate::kde_blur::KdeBlur::new(window)
+}
+
 /// Trasparente solo se l'estensione GNOME sfoca lo schermo, altrimenti bianca.
 #[cfg(target_os = "linux")]
 fn linux_backdrop(state: vetro::State) -> liquid::Backdrop {
@@ -208,6 +224,8 @@ struct App {
     show_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "linux")]
     glass: vetro::State,
+    #[cfg(target_os = "linux")]
+    kde_blur: Option<crate::kde_blur::KdeBlur>,
     /// Proposta dell'estensione rimandata: resta nei dettagli.
     #[cfg(target_os = "linux")]
     glass_declined: bool,
@@ -295,6 +313,8 @@ impl App {
             show_requested,
             #[cfg(target_os = "linux")]
             glass: glass_state(),
+            #[cfg(target_os = "linux")]
+            kde_blur: kde_blur(cc),
             #[cfg(target_os = "linux")]
             glass_declined: false,
             #[cfg(target_os = "linux")]
@@ -704,11 +724,16 @@ impl eframe::App for App {
 
 impl App {
     fn paint(&mut self, ui: &mut egui::Ui) {
-        // L'estensione si può accendere e spegnere mentre Ponte è aperto.
+        // La sfocatura si può accendere e spegnere mentre Ponte è aperto.
         #[cfg(target_os = "linux")]
         {
             self.glass = glass_state();
-            glass::set_backdrop(ui.ctx(), linux_backdrop(self.glass));
+            let backdrop = if self.kde_blurred(ui.ctx()) {
+                liquid::Backdrop::Blurred
+            } else {
+                linux_backdrop(self.glass)
+            };
+            glass::set_backdrop(ui.ctx(), backdrop);
         }
         let (update, failure_id) = if self.preview {
             (preview_update(), 0)
@@ -758,6 +783,21 @@ impl App {
 
 #[cfg(target_os = "linux")]
 impl App {
+    fn kde_blurred(&mut self, ctx: &egui::Context) -> bool {
+        let Some(blur) = &mut self.kde_blur else {
+            return false;
+        };
+        let maximized = ctx.input(|i| i.viewport().maximized == Some(true));
+        let radius = liquid::Backdrop::Blurred.surface(maximized).radius;
+        let scale = ctx.pixels_per_point();
+        let size = ctx.viewport_rect().size() * scale;
+        blur.update(
+            size.x.round() as u32,
+            size.y.round() as u32,
+            (radius * scale).round() as u32,
+        )
+    }
+
     fn glass_declined_file(&self) -> PathBuf {
         self.path.with_file_name("vetro-rimandato")
     }

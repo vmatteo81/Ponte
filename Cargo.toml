@@ -1,6 +1,6 @@
 [package]
 name = "ponte"
-version = "0.5.8"
+version = "0.5.9"
 edition = "2021"
 rust-version = "1.88"
 description = "Ponte: condivide mouse, tastiera e appunti tra PC Linux e Windows con latenza minima"
@@ -24,6 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 if-addrs = "0.15"
 log = "0.4"
 rand = "0.8"
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 spake2 = "0.4"
@@ -40,7 +41,6 @@ xkbcommon-dl = { version = "0.4", features = ["x11"] }
 zbus = "5"
 
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
